@@ -33,3 +33,9 @@ builder/dist/
 **/__pycache__/
 *.pyc
 *.pyo
+
+# Cloudflare Worker build / dev caches
+worker/node_modules/
+worker/.wrangler/
+worker/dist/
+

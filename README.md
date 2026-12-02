@@ -8,8 +8,11 @@
 .
 ├── app/                                # Android 本地反代客户端 (Kotlin / Jetpack Compose / OkHttp / Shizuku)
 ├── builder/                            # Python 资源构建与校验层 (stella-builder)
+├── worker/                             # Cloudflare Worker + R2 云端反代路由器
 └── .github/workflows/
-    ├── update-android-patches.yml      # 定时检查 CDN 更新并自动构建发布 Android Diff & 完整 Patch Release
+    ├── update-android-patches.yml      # 定时检查 CDN 更新 -> 发布 patch-and-* Release -> 同步 R2 -> 触发 app-* APK 发布
+    ├── build-android-apk.yml           # Android APK 打包与 app-* Release 发布（支持 tag/手动/联动调用）
+    ├── deploy-worker.yml               # Cloudflare Worker 测试与自动部署
     └── builder-ci.yml                  # builder 单元测试 CI
 ```
 
@@ -23,9 +26,14 @@
   - GitHub Actions 每 6 小时自动拉取国服（`nova-static.yostar.cn`）与国际服（`nova-static.stargazer-games.com`）Android 加密索引 `/meta/and.html` 及完整补丁清单链，并与最新 Release 的 `release-meta.json` 比对 `GAME_VER`、`RES_VER`、补丁数及候选资源指纹（`candidates_sha256`）。
   - 仅在检测到版本或资源差异变化（或手动触发 `force_rebuild`）时才执行完整下载、合成、严格校验（MD5 / SHA-256 / Unity AssetBundle CRC32 / 1-bit 越界篡改反向自测）并发布新 Release。
 
-## GitHub Release 产物说明
+## GitHub Release 产物与 Tag 规范
 
-每次自动发布（标签格式 `patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>`）包含以下文件：
+仓库将 **资源补丁** 与 **Android 客户端 APK** 分离为两套独立的 Release Tag：
+
+- **资源补丁 Release**：标签 `patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>`
+- **Android APK Release**：标签 `app-v<APP_VER>-cn<CN_RES_VER>`（或手动推送 `app-v<APP_VER>` 标签触发）
+
+补丁 Release 包含以下文件：
 
 | 文件 | 说明 |
 | :--- | :--- |

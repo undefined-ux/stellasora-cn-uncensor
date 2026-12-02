@@ -1,0 +1,243 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - "app-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. app-v1.0.0; leave empty to auto-generate)"
+        required: false
+        type: string
+        default: ""
+      app_version_name:
+        description: "Override Android versionName (default: 1.0)"
+        required: false
+        type: string
+        default: "1.0"
+      patch_tag:
+        description: "Patch release tag (patch-and-*) to bundle into APK (default: latest)"
+        required: false
+        type: string
+        default: ""
+      bundle_diff_assets:
+        description: "Bundle latest Android diff routes.db & deltas/ into APK assets"
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "APK release tag (distinct from patch-and-*)"
+        required: true
+        type: string
+      app_version_name:
+        description: "Android versionName"
+        required: false
+        type: string
+        default: "1.0"
+      patch_tag:
+        description: "Patch release tag to bundle into APK"
+        required: true
+        type: string
+      bundle_diff_assets:
+        description: "Bundle Android diff assets into APK"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-android-apk
+  cancel-in-progress: false
+
+jobs:
+  build-apk:
+    name: Build & Publish Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+
+      - name: Resolve APK tag & bundled patch release
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_APP_VER: ${{ inputs.app_version_name }}
+          INPUT_PATCH_TAG: ${{ inputs.patch_tag }}
+          INPUT_BUNDLE_DIFF: ${{ inputs.bundle_diff_assets }}
+        run: |
+          APP_VER="${INPUT_APP_VER:-1.0}"
+          PATCH_TAG="$INPUT_PATCH_TAG"
+
+          if [ -z "$PATCH_TAG" ] && [ "${INPUT_BUNDLE_DIFF:-true}" = "true" ]; then
+            PATCH_TAG=$(gh release list --exclude-drafts --limit 50 --json tagName --jq 'map(select(.tagName | startswith("patch-and-"))) | .[0].tagName // empty')
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF_NAME}" == app-v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            APP_VER="${RELEASE_TAG#app-v}"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
+          elif [ -n "$PATCH_TAG" ]; then
+            CN_PART=$(echo "$PATCH_TAG" | sed -nE 's/.*-(cn[0-9A-Za-z._-]+)-intl.*/\1/p')
+            if [ -n "$CN_PART" ]; then
+              RELEASE_TAG="app-v${APP_VER}-${CN_PART}"
+            else
+              RELEASE_TAG="app-v${APP_VER}-${GITHUB_RUN_NUMBER}"
+            fi
+          else
+            RELEASE_TAG="app-v${APP_VER}-r${GITHUB_RUN_NUMBER}"
+          fi
+
+          APP_VERSION_CODE="${GITHUB_RUN_NUMBER:-1}"
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "app_version_name=${APP_VER}"
+            echo "app_version_code=${APP_VERSION_CODE}"
+            echo "patch_tag=${PATCH_TAG}"
+            echo "bundle_diff=${INPUT_BUNDLE_DIFF:-true}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved APK tag: ${RELEASE_TAG} (versionName=${APP_VER}, versionCode=${APP_VERSION_CODE}, patch_tag=${PATCH_TAG:-none})"
+
+      - name: Download & extract Android diff assets into APK
+        if: steps.meta.outputs.bundle_diff == 'true' && steps.meta.outputs.patch_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PATCH_TAG: ${{ steps.meta.outputs.patch_tag }}
+        run: |
+          mkdir -p /tmp/patch-download app/src/main/assets/proxy
+          gh release download "$PATCH_TAG" \
+            --pattern "stellasora-android-diff-*.zip" \
+            --dir /tmp/patch-download
+          DIFF_ZIP=$(find /tmp/patch-download -maxdepth 1 -name 'stellasora-android-diff-*.zip' | head -n 1)
+          if [ -z "$DIFF_ZIP" ]; then
+            echo "Error: stellasora-android-diff-*.zip not found in release $PATCH_TAG" >&2
+            exit 1
+          fi
+          unzip -o "$DIFF_ZIP" "routes.db" "deltas/*" -d app/src/main/assets/proxy
+          ls -lh app/src/main/assets/proxy
+          echo "Bundled $(find app/src/main/assets/proxy/deltas -type f 2>/dev/null | wc -l) delta files."
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Prepare optional release signing keystore
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PW" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PW" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > /tmp/release.keystore
+            echo "keystore_path=/tmp/release.keystore" >> "$GITHUB_OUTPUT"
+            echo "mode=release-keystore" >> "$GITHUB_OUTPUT"
+          else
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Android unit tests & assembleRelease
+        env:
+          APP_VERSION_NAME: ${{ steps.meta.outputs.app_version_name }}
+          APP_VERSION_CODE: ${{ steps.meta.outputs.app_version_code }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace
+
+      - name: Package APK release assets & notes
+        env:
+          TAG: ${{ steps.meta.outputs.release_tag }}
+          APP_VER: ${{ steps.meta.outputs.app_version_name }}
+          APP_CODE: ${{ steps.meta.outputs.app_version_code }}
+          PATCH_TAG: ${{ steps.meta.outputs.patch_tag }}
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          mkdir -p dist-apk
+          APK_SRC=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "Error: No release APK found under app/build/outputs/apk/release" >&2
+            exit 1
+          fi
+          APK_NAME="stellasora-cn-uncensor-${TAG}.apk"
+          cp "$APK_SRC" "dist-apk/${APK_NAME}"
+          (cd dist-apk && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
+          APK_SIZE=$(du -h "dist-apk/${APK_NAME}" | awk '{print $1}')
+          APK_SHA=$(awk '{print $1}' dist-apk/SHA256SUMS.txt)
+
+          cat > dist-apk/release-notes.md <<EOF
+          ## Stella Sora CN Uncensor Android 客户端 (\`${TAG}\`)
+
+          - **APK 文件**：\`${APK_NAME}\` (${APK_SIZE})
+          - **版本号**：\`versionName=${APP_VER}\` / \`versionCode=${APP_CODE}\`
+          - **内置补丁基准**：\`${PATCH_TAG:-无内置补丁（纯动态路由）}\`
+          - **签名方式**：\`${SIGN_MODE}\`
+          - **SHA-256**：\`${APK_SHA}\`
+
+          > 说明：客户端 Release 使用 \`app-*\` 标签，与资源补丁 Release（\`patch-and-*\`）分开管理。
+          EOF
+
+          ls -lh dist-apk
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f /tmp/release.keystore
+
+      - name: Publish APK GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          ASSETS=()
+          for f in dist-apk/*; do
+            if [ "$(basename "$f")" != "release-notes.md" ]; then
+              ASSETS+=("$f")
+            fi
+          done
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; updating assets and notes..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "Android App ${TAG}" \
+              --notes-file dist-apk/release-notes.md
+          else
+            echo "Creating new APK release $TAG..."
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Android App ${TAG}" \
+              --notes-file dist-apk/release-notes.md
+          fi
+
+      - name: Write job summary
+        run: cat dist-apk/release-notes.md >> "$GITHUB_STEP_SUMMARY"
