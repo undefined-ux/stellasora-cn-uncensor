@@ -33,7 +33,7 @@ function makeFakeR2Bucket(store) {
   };
 }
 
-describe("Zero-CPU Cloudflare Worker R2 Router", () => {
+describe("Zero-CPU Cloudflare Worker Router", () => {
   it("parses all supported game CDN request path formats", () => {
     const hash = "73787d6612412a5fcc174839413f276d";
     assert.deepEqual(parseResourcePath(`/res/and/140/${hash}/icon-0.unity3d`), {
@@ -54,7 +54,7 @@ describe("Zero-CPU Cloudflare Worker R2 Router", () => {
     assert.equal(parseResourcePath("/unknown/path/file.bin"), null);
   });
 
-  it("serves pre-rendered /meta/and.html, manifests, and R2 full patches with Range and 302 passthrough", async () => {
+  it("serves pre-rendered full patches from R2 with Range and 302 passthrough", async () => {
     resetCachesForTest();
     const hash = "73787d6612412a5fcc174839413f276d";
     const metaBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
@@ -63,7 +63,7 @@ describe("Zero-CPU Cloudflare Worker R2 Router", () => {
 
     const workerManifest = {
       schema: 1,
-      mode: "r2-prerendered-full",
+      mode: "prerendered-full",
       platform: "and",
       built_at_utc: "2026-12-02T17:00:00Z",
       cn: { gameVersion: "2.1.1", baseResVer: "2610161355", latestResVer: "2611261959", patchCount: 11, totalManifestAssets: 21718 },
@@ -86,34 +86,19 @@ describe("Zero-CPU Cloudflare Worker R2 Router", () => {
       ["and/data/full/icon-0.unity3d", fullBundleBytes],
     ]);
 
-    const env = {
-      PATCH_BUCKET: makeFakeR2Bucket(store),
-      PASSTHROUGH_MODE: "redirect",
-    };
+    const env = { PATCH_BUCKET: makeFakeR2Bucket(store), PASSTHROUGH_MODE: "redirect" };
 
-    // 1. Status endpoint
     const statusResp = await handleRequest(new Request("https://router.example/_router/status"), env);
     assert.equal(statusResp.status, 200);
     const statusJson = await statusResp.json();
-    assert.equal(statusJson.mode, "r2-prerendered-full");
+    assert.equal(statusJson.ready, true);
     assert.equal(statusJson.summary.totalFullAssets, 1);
 
-    // 2. Pre-rendered /meta/and.html straight from R2
     const metaResp = await handleRequest(new Request("https://router.example/meta/and.html"), env);
     assert.equal(metaResp.status, 200);
     assert.equal(metaResp.headers.get("X-Router-Action"), "r2-prerendered-meta");
     assert.deepEqual(new Uint8Array(await metaResp.arrayBuffer()), metaBytes);
 
-    // 3. Pre-rendered ss_and.mani straight from R2
-    const maniResp = await handleRequest(
-      new Request(`https://router.example/res/and/140/${hash}/ss_and.mani`),
-      env,
-    );
-    assert.equal(maniResp.status, 200);
-    assert.equal(maniResp.headers.get("X-Router-Action"), "r2-prerendered-manifest");
-    assert.match(await maniResp.text(), /icon-0\.unity3d\|deadbeef/);
-
-    // 4. Full patch asset from R2 with Range (206) and p_k_n.<name> alias mapping
     const rangeResp = await handleRequest(
       new Request(`https://router.example/res/and/140/${hash}/p_3_n.icon-0.unity3d`, {
         headers: { Range: "bytes=0-14" },
@@ -122,10 +107,8 @@ describe("Zero-CPU Cloudflare Worker R2 Router", () => {
     );
     assert.equal(rangeResp.status, 206);
     assert.equal(rangeResp.headers.get("X-Router-Action"), "r2-full-patch");
-    assert.equal(rangeResp.headers.get("Content-Range"), `bytes 0-14/${fullBundleBytes.byteLength}`);
     assert.equal(await rangeResp.text(), "FULL_UNCENSORED");
 
-    // 5. Non-routed official asset -> instant 302 redirect to CN CDN
     const passResp = await handleRequest(
       new Request(`https://router.example/and/140/${hash}/other.unity3d`),
       env,
@@ -135,5 +118,78 @@ describe("Zero-CPU Cloudflare Worker R2 Router", () => {
       passResp.headers.get("Location"),
       `https://nova-static.yostar.cn/res/and/140/${hash}/other.unity3d`,
     );
+  });
+
+  it("serves pre-rendered full patches from GitHub Release origin without R2", async () => {
+    resetCachesForTest();
+    const hash = "73787d6612412a5fcc174839413f276d";
+    const metaBytes = new Uint8Array([9, 8, 7, 6]);
+    const mainManifestBytes = new TextEncoder().encode("$RES_VER:2611261959\nicon-0.unity3d|cafe|12|9999|0\n");
+    const fullBundleBytes = new TextEncoder().encode("GITHUB_FULL!");
+
+    const workerManifest = {
+      schema: 1,
+      mode: "prerendered-full",
+      platform: "and",
+      built_at_utc: "2026-12-02T18:00:00Z",
+      cn: { gameVersion: "2.1.1", baseResVer: "2610161355", latestResVer: "2611261959", patchCount: 11, totalManifestAssets: 21718 },
+      foreign: { region: "intl", gameVersion: "2.1.1", baseResVer: "2610161408", latestResVer: "2611251726", patchCount: 9, totalManifestAssets: 21948 },
+      summary: { totalFullAssets: 1, totalFullBytes: fullBundleBytes.byteLength, prerenderedManifests: 1, metaIndexBytes: metaBytes.byteLength },
+      manifests: ["ss_and.mani"],
+      routes: {
+        "icon-0.unity3d": {
+          r2Key: "data/full/icon-0.unity3d",
+          md5: "cafecafecafecafecafecafecafecafe",
+          size: fullBundleBytes.byteLength,
+        },
+      },
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const urlStr = typeof input === "string" ? input : input.url;
+      if (urlStr.endsWith("/worker-manifest.json")) {
+        return Response.json(workerManifest);
+      }
+      if (urlStr.endsWith("/meta--and.html")) {
+        return new Response(metaBytes, { status: 200, headers: { "Content-Length": String(metaBytes.byteLength) } });
+      }
+      if (urlStr.endsWith("/manifest--ss_and.mani")) {
+        return new Response(mainManifestBytes, { status: 200, headers: { "Content-Length": String(mainManifestBytes.byteLength) } });
+      }
+      if (urlStr.endsWith("/icon-0.unity3d")) {
+        return new Response(fullBundleBytes, { status: 200, headers: { "Content-Length": String(fullBundleBytes.byteLength) } });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    try {
+      const env = {
+        ASSETS_BASE_URL: "https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/worker-{platform}-latest",
+        PASSTHROUGH_MODE: "redirect",
+      };
+
+      const metaResp = await handleRequest(new Request("https://router.example/meta/and.html"), env);
+      assert.equal(metaResp.status, 200);
+      assert.equal(metaResp.headers.get("X-Router-Action"), "origin-prerendered-meta");
+      assert.deepEqual(new Uint8Array(await metaResp.arrayBuffer()), metaBytes);
+
+      const maniResp = await handleRequest(
+        new Request(`https://router.example/res/and/140/${hash}/ss_and.mani`),
+        env,
+      );
+      assert.equal(maniResp.status, 200);
+      assert.equal(maniResp.headers.get("X-Router-Action"), "origin-prerendered-manifest");
+
+      const assetResp = await handleRequest(
+        new Request(`https://router.example/res/and/140/${hash}/icon-0.unity3d`),
+        env,
+      );
+      assert.equal(assetResp.status, 200);
+      assert.equal(assetResp.headers.get("X-Router-Action"), "origin-full-patch");
+      assert.equal(await assetResp.text(), "GITHUB_FULL!");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -4,13 +4,17 @@
  * Design ("storage over CPU time"):
  * - GitHub Actions pre-renders ALL full `.unity3d` patches, rewritten `/meta/{plat}.html`,
  *   rewritten `ss_{plat}.mani` / `p_*_m.*` manifests, and a tiny `worker-manifest.json`
- *   lookup table into Cloudflare R2.
- * - At runtime this Worker performs ZERO AES crypto, ZERO Protobuf parsing, ZERO MD5,
- *   ZERO manifest rewriting, and ZERO diff/patch computation (<1 ms CPU per request).
+ *   lookup table (no diff patching on Worker!).
+ * - Supports TWO storage backends (zero-CPU streaming, Range/206/HEAD/ETag):
+ *     1. Optional Cloudflare R2 (`PATCH_BUCKET` binding) when enabled
+ *     2. Free GitHub Releases origin (`ASSETS_BASE_URL`, e.g. `worker-and-latest` release)
+ *        cached & streamed at Cloudflare edge (zero credit card / zero R2 needed!)
+ * - Unmodified official CN assets immediately `302` redirect to CN official CDN.
  */
 
 export interface Env {
   PATCH_BUCKET?: R2Bucket;
+  ASSETS_BASE_URL?: string;
   CN_CDN_BASE?: string;
   R2_PREFIX?: string;
   PASSTHROUGH_MODE?: string;
@@ -63,6 +67,7 @@ const PATCH_NEW_ASSET_RE = /^p_(\d+)_[nN]\.(.+)$/;
 interface CachedManifest {
   doc: WorkerManifest | null;
   manifestSet: Set<string>;
+  source: string;
   loadedAt: number;
 }
 
@@ -82,6 +87,15 @@ function getPlatformPrefix(env: Env, platform: string): string {
   return root ? `${root}/${platform}` : platform;
 }
 
+function getAssetsBaseUrl(env: Env, platform: string): string | null {
+  const configured = env.ASSETS_BASE_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "").replace("{platform}", platform);
+  }
+  const repo = env.GITHUB_REPO?.trim() || DEFAULT_GITHUB_REPO;
+  return `https://github.com/${repo}/releases/download/worker-${platform}-latest`;
+}
+
 async function loadWorkerManifest(env: Env, platform: string): Promise<CachedManifest> {
   const now = Date.now();
   const ttlMs = getCacheTtlMs(env);
@@ -90,34 +104,63 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
     return cached;
   }
 
-  if (!env.PATCH_BUCKET) {
-    const empty: CachedManifest = { doc: null, manifestSet: new Set(), loadedAt: now };
-    manifestCache.set(platform, empty);
-    return empty;
+  // 1. Prefer R2 if bound
+  if (env.PATCH_BUCKET) {
+    const key = `${getPlatformPrefix(env, platform)}/worker-manifest.json`;
+    const obj = await env.PATCH_BUCKET.get(key);
+    if (obj) {
+      const doc = (await obj.json()) as WorkerManifest;
+      const entry: CachedManifest = {
+        doc,
+        manifestSet: new Set(doc.manifests ?? []),
+        source: `r2://${key}`,
+        loadedAt: now,
+      };
+      manifestCache.set(platform, entry);
+      return entry;
+    }
   }
 
-  const key = `${getPlatformPrefix(env, platform)}/worker-manifest.json`;
-  const obj = await env.PATCH_BUCKET.get(key);
-  if (!obj) {
-    const empty: CachedManifest = { doc: null, manifestSet: new Set(), loadedAt: now };
-    manifestCache.set(platform, empty);
-    return empty;
+  // 2. Fallback to GitHub Release flat static origin
+  const assetsBase = getAssetsBaseUrl(env, platform);
+  if (assetsBase) {
+    const manifestUrl = `${assetsBase}/worker-manifest.json`;
+    try {
+      const resp = await fetch(manifestUrl, {
+        headers: { "User-Agent": "stellasora-cf-router/2.1" },
+        redirect: "follow",
+        cf: { cacheEverything: true, cacheTtl: 60 },
+      } as RequestInit);
+      if (resp.ok) {
+        const doc = (await resp.json()) as WorkerManifest;
+        const entry: CachedManifest = {
+          doc,
+          manifestSet: new Set(doc.manifests ?? []),
+          source: manifestUrl,
+          loadedAt: now,
+        };
+        manifestCache.set(platform, entry);
+        return entry;
+      }
+    } catch {
+      // Fall through cleanly to CN CDN passthrough
+    }
   }
 
-  const doc = (await obj.json()) as WorkerManifest;
-  const entry: CachedManifest = {
-    doc,
-    manifestSet: new Set(doc.manifests ?? []),
+  const empty: CachedManifest = {
+    doc: null,
+    manifestSet: new Set(),
+    source: assetsBase ? `pending:${assetsBase}` : "none",
     loadedAt: now,
   };
-  manifestCache.set(platform, entry);
-  return entry;
+  manifestCache.set(platform, empty);
+  return empty;
 }
 
 export interface ParsedResourcePath {
   platform: string;
   filename: string;
-  cnRelativePath: string; // e.g. /res/and/140/<hash>/<file> or /res/and/<file>
+  cnRelativePath: string;
 }
 
 export function parseResourcePath(pathname: string): ParsedResourcePath | null {
@@ -208,10 +251,7 @@ async function serveR2Object(
     if (!head) return null;
     return new Response(null, {
       status: 200,
-      headers: {
-        ...baseHeaders,
-        "Content-Length": String(head.size),
-      },
+      headers: { ...baseHeaders, "Content-Length": String(head.size) },
     });
   }
 
@@ -223,10 +263,7 @@ async function serveR2Object(
     if (!parsed) {
       return new Response(null, {
         status: 416,
-        headers: {
-          "Content-Range": `bytes */${head.size}`,
-          "Content-Length": "0",
-        },
+        headers: { "Content-Range": `bytes */${head.size}`, "Content-Length": "0" },
       });
     }
     const partial = await bucket.get(key, {
@@ -247,10 +284,51 @@ async function serveR2Object(
   if (!obj) return null;
   return new Response(obj.body, {
     status: 200,
-    headers: {
-      ...baseHeaders,
-      "Content-Length": String(obj.size),
-    },
+    headers: { ...baseHeaders, "Content-Length": String(obj.size) },
+  });
+}
+
+async function serveRemoteAsset(
+  request: Request,
+  assetUrl: string,
+  contentType: string,
+  cacheControl: string,
+  edgeCacheTtl: number,
+  actionHeader: string,
+  etag?: string,
+): Promise<Response | null> {
+  const reqHeaders = new Headers({ "User-Agent": "stellasora-cf-router/2.1" });
+  const rangeHeader = request.headers.get("Range");
+  if (rangeHeader) {
+    reqHeaders.set("Range", rangeHeader);
+  }
+  const upstream = await fetch(assetUrl, {
+    method: request.method,
+    headers: reqHeaders,
+    redirect: "follow",
+    cf: rangeHeader ? undefined : { cacheEverything: true, cacheTtl: edgeCacheTtl },
+  } as RequestInit);
+
+  if (!upstream.ok && upstream.status !== 206) {
+    return null;
+  }
+
+  const outHeaders = new Headers();
+  outHeaders.set("Content-Type", contentType);
+  outHeaders.set("Accept-Ranges", "bytes");
+  outHeaders.set("Cache-Control", cacheControl);
+  outHeaders.set("X-Router-Action", actionHeader);
+  if (etag) {
+    outHeaders.set("ETag", `"${etag}"`);
+  }
+  for (const h of ["Content-Length", "Content-Range"]) {
+    const val = upstream.headers.get(h);
+    if (val) outHeaders.set(h, val);
+  }
+
+  return new Response(request.method === "HEAD" ? null : upstream.body, {
+    status: upstream.status,
+    headers: outHeaders,
   });
 }
 
@@ -271,12 +349,11 @@ async function passthroughChina(
     });
   }
 
-  const headers = new Headers();
+  const headers = new Headers({ "User-Agent": "stellasora-cf-router/2.1" });
   for (const h of ["Range", "If-Range", "If-None-Match", "If-Modified-Since"]) {
     const val = request.headers.get(h);
     if (val) headers.set(h, val);
   }
-  headers.set("User-Agent", "stellasora-cf-router/2.0");
 
   const upstream = await fetch(targetUrl, {
     method: request.method,
@@ -298,7 +375,7 @@ async function handleReleaseHelper(url: URL, env: Env, method: string): Promise<
   if (url.pathname === "/_router/releases/latest") {
     const apiResp = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=20`, {
       headers: {
-        "User-Agent": "stellasora-cf-router/2.0",
+        "User-Agent": "stellasora-cf-router/2.1",
         Accept: "application/vnd.github+json",
       },
     });
@@ -339,7 +416,7 @@ async function handleReleaseHelper(url: URL, env: Env, method: string): Promise<
     const ghUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
     const resp = await fetch(ghUrl, {
       method,
-      headers: { "User-Agent": "stellasora-cf-router/2.0" },
+      headers: { "User-Agent": "stellasora-cf-router/2.1" },
       redirect: "follow",
     });
     const outHeaders = new Headers(resp.headers);
@@ -363,14 +440,16 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   const passthroughMode = (env.PASSTHROUGH_MODE ?? "redirect").toLowerCase();
 
   // 1. Health & diagnostic status
-  if (url.pathname === "/health" || url.pathname === "/_router/status") {
+  if (url.pathname === "/" || url.pathname === "/health" || url.pathname === "/_router/status") {
     const loaded = await loadWorkerManifest(env, "and");
     return Response.json(
       {
         status: "ok",
         service: "stellasora-cn-uncensor-router",
-        mode: "r2-prerendered-full",
+        mode: "prerendered-full",
+        ready: Boolean(loaded.doc),
         r2Bound: Boolean(env.PATCH_BUCKET),
+        assetsSource: loaded.source,
         passthroughMode,
         builtAtUtc: loaded.doc?.built_at_utc ?? null,
         cn: loaded.doc?.cn ?? null,
@@ -385,7 +464,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return handleReleaseHelper(url, env, request.method);
   }
 
-  // 2. Pre-rendered `/meta/{and,win,ios}.html` directly from R2 (0 ms crypto!)
+  // 2. Pre-rendered `/meta/{and,win,ios}.html` (0 ms crypto!)
   const metaMatch = /^\/meta\/(and|win|ios)\.html$/.exec(url.pathname);
   if (metaMatch) {
     const platform = metaMatch[1];
@@ -401,6 +480,18 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       );
       if (r2Resp) return r2Resp;
     }
+    const assetsBase = getAssetsBaseUrl(env, platform);
+    if (assetsBase) {
+      const ghResp = await serveRemoteAsset(
+        request,
+        `${assetsBase}/meta--${platform}.html`,
+        "application/octet-stream",
+        "public, max-age=60",
+        60,
+        "origin-prerendered-meta",
+      );
+      if (ghResp) return ghResp;
+    }
     return passthroughChina(request, `${cnBase}/meta/${platform}.html${url.search}`, passthroughMode, "cn-meta-fallback");
   }
 
@@ -412,41 +503,64 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
   const { platform, filename, cnRelativePath } = parsed;
   const cnUrl = `${cnBase}${cnRelativePath}${url.search}`;
+  const loaded = await loadWorkerManifest(env, platform);
+  const prefix = getPlatformPrefix(env, platform);
+  const assetsBase = getAssetsBaseUrl(env, platform);
 
-  if (env.PATCH_BUCKET) {
-    const loaded = await loadWorkerManifest(env, platform);
-    const prefix = getPlatformPrefix(env, platform);
-
-    // 3a. Pre-rendered manifest (`ss_{plat}.mani`, `ss_{plat}_add.mani`, `p_k_m.*`)
-    if (loaded.manifestSet.has(filename)) {
-      const key = `${prefix}/manifests/${filename}`;
+  // 3a. Pre-rendered manifest (`ss_{plat}.mani`, `ss_{plat}_add.mani`, `p_k_m.*`)
+  if (loaded.manifestSet.has(filename)) {
+    if (env.PATCH_BUCKET) {
       const r2Resp = await serveR2Object(
         request,
         env.PATCH_BUCKET,
-        key,
+        `${prefix}/manifests/${filename}`,
         "text/plain; charset=utf-8",
         "public, max-age=60",
         "r2-prerendered-manifest",
       );
       if (r2Resp) return r2Resp;
     }
+    if (assetsBase) {
+      const ghResp = await serveRemoteAsset(
+        request,
+        `${assetsBase}/manifest--${encodeURIComponent(filename)}`,
+        "text/plain; charset=utf-8",
+        "public, max-age=60",
+        60,
+        "origin-prerendered-manifest",
+      );
+      if (ghResp) return ghResp;
+    }
+  }
 
-    // 3b. Full uncensored `.unity3d` bundle (also map `p_k_n.<name>` -> `<name>`)
-    const patchNewMatch = PATCH_NEW_ASSET_RE.exec(filename);
-    const routeKey = patchNewMatch ? patchNewMatch[2] : filename;
-    const route = loaded.doc?.routes?.[routeKey];
-    if (route) {
-      const key = `${prefix}/${route.r2Key.replace(/^\/+/, "")}`;
+  // 3b. Full uncensored `.unity3d` bundle (also map `p_k_n.<name>` -> `<name>`)
+  const patchNewMatch = PATCH_NEW_ASSET_RE.exec(filename);
+  const routeKey = patchNewMatch ? patchNewMatch[2] : filename;
+  const route = loaded.doc?.routes?.[routeKey];
+  if (route) {
+    if (env.PATCH_BUCKET) {
       const r2Resp = await serveR2Object(
         request,
         env.PATCH_BUCKET,
-        key,
+        `${prefix}/${route.r2Key.replace(/^\/+/, "")}`,
         "application/octet-stream",
         "public, max-age=3600",
         "r2-full-patch",
         route.md5,
       );
       if (r2Resp) return r2Resp;
+    }
+    if (assetsBase) {
+      const ghResp = await serveRemoteAsset(
+        request,
+        `${assetsBase}/${encodeURIComponent(routeKey)}`,
+        "application/octet-stream",
+        "public, max-age=3600",
+        3600,
+        "origin-full-patch",
+        route.md5,
+      );
+      if (ghResp) return ghResp;
     }
   }
 

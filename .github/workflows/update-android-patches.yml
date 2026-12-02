@@ -175,6 +175,52 @@ jobs:
             --workers 6 \
             --no-previews
 
+      - name: Publish pre-rendered full patch origin for CF Worker (worker-and-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CN_GAME_VER: ${{ needs.check.outputs.cn_game_ver }}
+          CN_RES_VER: ${{ needs.check.outputs.cn_latest_res_ver }}
+          INTL_RES_VER: ${{ needs.check.outputs.intl_latest_res_ver }}
+        run: |
+          WORKER_TAG="worker-and-latest"
+          FLAT_DIR="proxy/builder/dist/r2-site/and-flat"
+          NOTES="Pre-rendered zero-CPU full patch origin for Cloudflare Worker (\`GAME_VER=${CN_GAME_VER}\`, CN \`${CN_RES_VER}\` / INTL \`${INTL_RES_VER}\`)."
+
+          # Ensure rolling tag release exists (marked prerelease + latest=false so it won't hijack main Latest badge)
+          if ! gh release view "$WORKER_TAG" >/dev/null 2>&1; then
+            gh release create "$WORKER_TAG" \
+              --title "CF Worker Origin (Android Full)" \
+              --notes "$NOTES" \
+              --prerelease \
+              --latest=false
+          fi
+
+          # 1. Upload full .unity3d bundles, manifests, and meta first
+          shopt -s nullglob
+          PRE_FILES=()
+          for f in "$FLAT_DIR"/*; do
+            if [ "$(basename "$f")" != "worker-manifest.json" ]; then
+              PRE_FILES+=("$f")
+            fi
+          done
+          if [ "${#PRE_FILES[@]}" -gt 0 ]; then
+            gh release upload "$WORKER_TAG" "${PRE_FILES[@]}" --clobber
+          fi
+
+          # 2. Upload worker-manifest.json last for clean cutover
+          gh release upload "$WORKER_TAG" "$FLAT_DIR/worker-manifest.json" --clobber
+          gh release edit "$WORKER_TAG" --notes "$NOTES" --prerelease --latest=false
+
+          # 3. Prune stale assets that are no longer in the current build
+          EXISTING_ASSETS=$(gh release view "$WORKER_TAG" --json assets --jq '.assets[].name')
+          while IFS= read -r asset_name; do
+            [ -z "$asset_name" ] && continue
+            if [ ! -f "$FLAT_DIR/$asset_name" ]; then
+              echo "Pruning obsolete worker origin asset: $asset_name"
+              gh release delete-asset "$WORKER_TAG" "$asset_name" --yes || true
+            fi
+          done <<< "$EXISTING_ASSETS"
+
       - name: Sync pre-rendered full patch site to Cloudflare R2 (optional)
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

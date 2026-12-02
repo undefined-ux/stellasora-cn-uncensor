@@ -274,7 +274,7 @@ def export_worker_bundle(
     built_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     worker_manifest = {
         "schema": 1,
-        "mode": "r2-prerendered-full",
+        "mode": "prerendered-full",
         "platform": platform,
         "built_at_utc": built_at_utc,
         "cn": report["cn"],
@@ -295,9 +295,24 @@ def export_worker_bundle(
         newline="\n",
     )
 
+    # 6. Also emit a flat-filename directory (`<out_dir>/<plat>-flat/`) for zero-R2 GitHub Release hosting:
+    #    - worker-manifest.json
+    #    - meta--<plat>.html
+    #    - manifest--<manifest_name>
+    #    - <asset_name>.unity3d
+    flat_dir = out_dir / f"{platform}-flat"
+    flat_dir.mkdir(parents=True, exist_ok=True)
+    _link_or_copy(manifest_json_path, flat_dir / "worker-manifest.json")
+    _link_or_copy(meta_out_path, flat_dir / f"meta--{platform}.html")
+    for m_name in rendered_manifests:
+        _link_or_copy(mani_dir / m_name, flat_dir / f"manifest--{m_name}")
+    for name, info in worker_routes.items():
+        _link_or_copy(plat_dir / info["r2Key"], flat_dir / name)
+
     return {
         "platform": platform,
         "out_dir": str(plat_dir),
+        "flat_dir": str(flat_dir),
         "meta_path": str(meta_out_path),
         "manifest_json": str(manifest_json_path),
         "total_full_assets": len(worker_routes),

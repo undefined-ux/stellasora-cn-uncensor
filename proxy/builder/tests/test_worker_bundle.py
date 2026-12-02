@@ -150,6 +150,12 @@ def test_export_worker_bundle_prerenders_meta_manifests_and_full_assets(tmp_path
     assert decoded_meta["other.unity3d"].checksum == off_other_md5
 
     wm = json.loads((plat_dir / "worker-manifest.json").read_text(encoding="utf-8"))
-    assert wm["mode"] == "r2-prerendered-full"
+    assert wm["mode"] == "prerendered-full"
     assert wm["routes"]["icon-0.unity3d"]["r2Key"] == "data/full/icon-0.unity3d"
     assert (plat_dir / "data" / "full" / "icon-0.unity3d").read_bytes() == new_icon_payload
+
+    flat_dir = out_dir / "and-flat"
+    assert (flat_dir / "worker-manifest.json").is_file()
+    assert (flat_dir / "meta--and.html").read_bytes() == (plat_dir / "meta" / "and.html").read_bytes()
+    assert (flat_dir / "manifest--ss_and.mani").read_text(encoding="utf-8") == rewritten_main
+    assert (flat_dir / "icon-0.unity3d").read_bytes() == new_icon_payload
