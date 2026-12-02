@@ -1,6 +1,8 @@
 # Stella Sora Cloudflare Worker Router (`proxy/cf-worker/`)
 
-**重存储、零 CPU 耗时**设计的 Cloudflare Workers 云端反代路由器（已部署至 `https://stellasora-cn-uncensor-router.undefined-1.workers.dev`）：
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/undefined-ux/stellasora-cn-uncensor/tree/master/proxy/cf-worker)
+
+**重存储、零 CPU 耗时**设计的 Cloudflare Workers 云端反代路由器：
 
 - **全量预生成（只存 Full Patch，不存 Diff，零运行时 CPU 开销）**：
   - 所有完整反和谐 `.unity3d`、预改写并重加密好的 `/meta/and.html`、预改写好的 `ss_and.mani` / `ss_and_add.mani` / `p_*_m.ss_and.mani` 以及轻量索引 `worker-manifest.json` 全部由 GitHub Actions 离线生成并推送至滚动 Release `worker-and-latest`（零信用卡、无限免费存储，Cloudflare 边缘自动缓存；如果未来启用 R2 并绑定 `PATCH_BUCKET`，Worker 会自动优先读取 R2）。
@@ -24,11 +26,11 @@
 
 ## 自动部署配置
 
-- **数据/补丁自动更新（已全自动、免配置）**：每次 `Update Android Patches & Release` 运行后自动刷新 `worker-and-latest`，Worker 在 `120s` 内自动加载新版本，无需重新部署 Worker。
-- **Worker 代码自动部署（二选一）**：
-  1. **GitHub Actions 自动部署（推荐）**：在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 仅需添加 **1 个 Secret**：
-     - `CLOUDFLARE_API_TOKEN`（权限选 `Edit Cloudflare Workers`；`account_id` 已写入 `wrangler.toml`）。
-  2. **Cloudflare Workers Builds 原生 Git 连接**：在 Cloudflare 控制台 → Workers → `stellasora-cn-uncensor-router` → **Settings → Build → Connect Git**，绑定本仓库并将 Root directory 设为 `proxy/cf-worker`。
+- **数据/补丁自动更新（免配置全自动）**：每次 `Update Android Patches & Release` 运行后自动刷新 `worker-and-latest`，Worker 在 `120s` 内自动加载新版本，无需重新部署代码。
+- **Worker 代码自动部署（Cloudflare 原生 Git 构建，推荐）**：
+  1. 新用户直接点击上方 **Deploy to Cloudflare** 按钮即可一键克隆、部署并自动配置 Git 推送自动构建。
+  2. 已有 Worker 实例可在 Cloudflare 控制台 → **Workers & Pages** → `stellasora-cn-uncensor-router` → **Settings → Build → Connect Git**，选择仓库 `undefined-ux/stellasora-cn-uncensor`、分支 `master`、Root directory 填写 `proxy/cf-worker`、Deploy command 保持 `npx wrangler deploy`。
+  3. 亦兼容 GitHub Actions 部署（仅在仓库 Secrets 配置了 `CLOUDFLARE_API_TOKEN` 时生效）。
 
 ## 本地测试
 

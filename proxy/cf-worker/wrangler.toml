@@ -1,6 +1,5 @@
 name = "stellasora-cn-uncensor-router"
 main = "src/index.ts"
-account_id = "fb348df59895164d324d05ae794ac569"
 compatibility_date = "2026-12-02"
 workers_dev = true
 

@@ -1,6 +1,10 @@
 # Stella Sora CN Uncensor (`stellasora-cn-uncensor`)
 
-面向《星塔旅人》（Stella Sora）国服的 **Android 本地反向代理客户端**、**自动化反和谐资源构建层** 与 **Cloudflare Worker + R2 零 CPU 耗时云端反代路由器**。
+面向《星塔旅人》（Stella Sora）国服的 **Android 本地反向代理客户端**、**自动化反和谐资源构建层** 与 **Cloudflare Worker 零 CPU 耗时云端反代路由器**。
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/undefined-ux/stellasora-cn-uncensor/tree/master/proxy/cf-worker)
+
+> 点击上方按钮可将 `proxy/cf-worker/` 一键部署到你自己的 Cloudflare 账户（自动绑定 Git 自动构建更新，默认零 R2、零信用卡、内置多层限流与熔断保护，自动拉取本仓库 `worker-and-latest` 预生成完整补丁源）。
 
 ## 仓库结构（Android App 与 Proxy 彻底隔离）
 
