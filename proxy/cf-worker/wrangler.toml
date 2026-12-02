@@ -14,21 +14,21 @@ enabled = true
 [observability.traces]
 enabled = true
 
-# Native Cloudflare Edge Rate Limiters & Circuit Breakers (included free with Workers)
+# Native Cloudflare Edge Rate Limiters & Circuit Breakers (tuned for game CDN burst downloads, included free)
 [[ratelimits]]
 name = "IP_RATE_LIMITER"
 namespace_id = "1001"
-simple = { limit = 180, period = 60 }
+simple = { limit = 2000, period = 60 }
 
 [[ratelimits]]
 name = "GLOBAL_CIRCUIT_BREAKER"
 namespace_id = "1002"
-simple = { limit = 1200, period = 60 }
+simple = { limit = 10000, period = 60 }
 
 [[ratelimits]]
 name = "DOWNLOAD_RATE_LIMITER"
 namespace_id = "1003"
-simple = { limit = 15, period = 60 }
+simple = { limit = 30, period = 60 }
 
 # Optional: bind a custom domain if you add a zone to Cloudflare later
 # routes = [
@@ -47,14 +47,15 @@ R2_PREFIX = ""
 PASSTHROUGH_MODE = "redirect"
 CACHE_TTL_SECONDS = "120"
 GITHUB_REPO = "undefined-ux/stellasora-cn-uncensor"
-# Circuit breaker settings:
+# Circuit breaker settings (tuned for game CDN download bursts):
 # - EMERGENCY_BYPASS: set "true" to immediately halt all origin traffic
-# - CIRCUIT_BREAKER_ACTION: "503" (default, hard stop with Retry-After) or "cn-fallback" (302 to CN CDN)
-# - WINDOW_MAX_ORIGIN_BYTES: 536870912 = 512 MiB per 60s per isolate
-# - CIRCUIT_COOLDOWN_SECONDS: 300 = 5 minutes cooldown after fuse trips
+# - CIRCUIT_BREAKER_ACTION: "503" (default, tells client to retry with Retry-After without MD5 mismatch) or "cn-fallback"
+# - WINDOW_MAX_ORIGIN_BYTES: 4294967296 = 4 GiB per 60s per isolate (full pack is ~768 MiB)
+# - CIRCUIT_COOLDOWN_SECONDS: 180 = 3 minutes cooldown after fuse trips
+# - MAX_CONCURRENT_ORIGIN_FETCHES: 64 simultaneous heavy origin streams per isolate
 EMERGENCY_BYPASS = "false"
 CIRCUIT_BREAKER_ACTION = "503"
-CIRCUIT_COOLDOWN_SECONDS = "300"
-WINDOW_MAX_ORIGIN_BYTES = "536870912"
-MAX_CONCURRENT_ORIGIN_FETCHES = "12"
+CIRCUIT_COOLDOWN_SECONDS = "180"
+WINDOW_MAX_ORIGIN_BYTES = "4294967296"
+MAX_CONCURRENT_ORIGIN_FETCHES = "64"
 DISABLE_RELEASE_PROXY = "false"

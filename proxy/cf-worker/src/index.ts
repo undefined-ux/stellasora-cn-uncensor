@@ -77,6 +77,9 @@ const SUPPORTED_PLATFORMS = new Set(["and", "win", "ios"]);
 const FOLDER_HASH_RE = /^[0-9a-f]{32}$/;
 const PATCH_NEW_ASSET_RE = /^p_(\d+)_[nN]\.(.+)$/;
 const BYTE_WINDOW_MS = 60_000;
+const DEFAULT_COOLDOWN_SECONDS = 180;
+const DEFAULT_WINDOW_MAX_ORIGIN_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB / 60s per isolate
+const DEFAULT_MAX_CONCURRENT_ORIGIN = 64;
 
 interface CachedManifest {
   doc: WorkerManifest | null;
@@ -160,9 +163,9 @@ function recordOriginBytes(env: Env, bytes: number): void {
     fuseState.windowOriginBytes = 0;
   }
   fuseState.windowOriginBytes += bytes;
-  const maxBytes = parsePositiveInt(env.WINDOW_MAX_ORIGIN_BYTES, 512 * 1024 * 1024);
+  const maxBytes = parsePositiveInt(env.WINDOW_MAX_ORIGIN_BYTES, DEFAULT_WINDOW_MAX_ORIGIN_BYTES);
   if (fuseState.windowOriginBytes >= maxBytes) {
-    const cooldownMs = parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, 300) * 1000;
+    const cooldownMs = parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, DEFAULT_COOLDOWN_SECONDS) * 1000;
     fuseState.trippedUntilMs = now + cooldownMs;
     fuseState.tripReason = `byte-budget-exceeded:${fuseState.windowOriginBytes}`;
   }
@@ -175,7 +178,7 @@ function buildCircuitOpenResponse(
   statusCode: number = 503,
 ): Response {
   const action = (env.CIRCUIT_BREAKER_ACTION ?? "503").toLowerCase();
-  const retryAfter = String(parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, 300));
+  const retryAfter = String(parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, DEFAULT_COOLDOWN_SECONDS));
 
   if (statusCode !== 429 && action === "cn-fallback" && fallbackCnUrl) {
     return new Response(null, {
@@ -227,7 +230,7 @@ async function checkCircuitBreaker(
   if (env.GLOBAL_CIRCUIT_BREAKER) {
     const globalRes = await env.GLOBAL_CIRCUIT_BREAKER.limit({ key: "global" });
     if (!globalRes.success) {
-      const cooldownMs = parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, 300) * 1000;
+      const cooldownMs = parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, DEFAULT_COOLDOWN_SECONDS) * 1000;
       fuseState.trippedUntilMs = now + cooldownMs;
       fuseState.tripReason = "global-burst-limit";
       return buildCircuitOpenResponse("global-burst-limit", env, fallbackCnUrl, 503);
@@ -455,7 +458,7 @@ async function serveRemoteAsset(
   fallbackCnUrl: string | null,
   etag?: string,
 ): Promise<Response | null> {
-  const maxConcurrent = parsePositiveInt(env.MAX_CONCURRENT_ORIGIN_FETCHES, 12);
+  const maxConcurrent = parsePositiveInt(env.MAX_CONCURRENT_ORIGIN_FETCHES, DEFAULT_MAX_CONCURRENT_ORIGIN);
   if (fuseState.inFlightOrigin >= maxConcurrent) {
     return buildCircuitOpenResponse("origin-concurrency-limit", env, fallbackCnUrl, 503);
   }
@@ -647,9 +650,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           isolateFuseTripped: isolateFuseActive,
           isolateTripReason: isolateFuseActive ? fuseState.tripReason : null,
           windowOriginBytes: fuseState.windowOriginBytes,
-          windowMaxOriginBytes: parsePositiveInt(env.WINDOW_MAX_ORIGIN_BYTES, 512 * 1024 * 1024),
+          windowMaxOriginBytes: parsePositiveInt(env.WINDOW_MAX_ORIGIN_BYTES, DEFAULT_WINDOW_MAX_ORIGIN_BYTES),
           inFlightOrigin: fuseState.inFlightOrigin,
-          maxConcurrentOrigin: parsePositiveInt(env.MAX_CONCURRENT_ORIGIN_FETCHES, 12),
+          maxConcurrentOrigin: parsePositiveInt(env.MAX_CONCURRENT_ORIGIN_FETCHES, DEFAULT_MAX_CONCURRENT_ORIGIN),
         },
         builtAtUtc: loaded.doc?.built_at_utc ?? null,
         cn: loaded.doc?.cn ?? null,

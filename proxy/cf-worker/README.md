@@ -15,13 +15,13 @@
   - 未修改官服资源 → 直接返回 `302` 跳转至国服官服 CDN（零 Worker 流量消耗）
   - 辅助端点：`/_router/releases/latest`、`/_router/download/<tag>/<asset>`
 
-- **多层熔断与防刷账单保护**：
+- **多层熔断与防刷账单保护（按游戏资源 CDN 并发下载特征调优）**：
   - **Cloudflare 原生边缘限流器（免费内置）**：
-    - `IP_RATE_LIMITER`：单 IP 每 60 秒最多 `180` 次请求，超限返回 `429 Too Many Requests`（0 上游请求）。
-    - `GLOBAL_CIRCUIT_BREAKER`：全局突发每 60 秒超过 `1200` 次请求自动熔断并触发 `300s` 冷却。
-    - `DOWNLOAD_RATE_LIMITER`：`/_router/*` 下载接口单 IP 每 60 秒最多 `15` 次，防滥用刷流量。
-  - **实例级带宽预算与并发熔断**：单实例 60 秒内源站转发流量超过 `512 MiB`（`WINDOW_MAX_ORIGIN_BYTES`）或同时并发源站拉取超过 `12`（`MAX_CONCURRENT_ORIGIN_FETCHES`）自动熔断 `300s`。
-  - **紧急一键开关 & 降级动作**：环境变量 `EMERGENCY_BYPASS="true"` 可立即切断全部源站拉取；`CIRCUIT_BREAKER_ACTION` 默认 `"503"`（带 `Retry-After` 强制退避），也可切换 `"cn-fallback"`（302 跳转回官服 CDN）。
+    - `IP_RATE_LIMITER`：单 IP 每 60 秒限 `2000` 次请求（保障单玩家全量更新/校验数百～上千文件不误伤，同时拦截单 IP 死循环/洪水攻击），超限返回 `429 Too Many Requests`（0 上游请求）。
+    - `GLOBAL_CIRCUIT_BREAKER`：单节点全局突发每 60 秒超过 `10000` 次请求自动熔断并进入 `180s` 冷却（容纳维护后数十名玩家并发更新，仅拦截极端异常流量风暴）。
+    - `DOWNLOAD_RATE_LIMITER`：`/_router/*` 下载接口单 IP 每 60 秒限 `30` 次，防公开滥用刷流量。
+  - **实例级带宽预算与并发熔断**：单实例 60 秒内源站转发流量超过 `4 GiB`（`WINDOW_MAX_ORIGIN_BYTES`，整套全量补丁约 768 MiB，可同时承接 5+ 满速全量下载）或同时并发源站拉取超过 `64`（`MAX_CONCURRENT_ORIGIN_FETCHES`）自动熔断 `180s`。
+  - **紧急一键开关 & 降级动作**：环境变量 `EMERGENCY_BYPASS="true"` 可立即切断全部源站拉取；`CIRCUIT_BREAKER_ACTION` 默认 `"503"`（带 `Retry-After` 让游戏客户端退避重试，避免返回错 MD5 文件），也可按需切换 `"cn-fallback"`。
   - **免费计划天然封顶**：当前账户为 Workers 免费版（100,000 req/day 硬上限、10 ms CPU 硬上限，超限自动停服不会产生超额计费）。
 
 ## 自动部署配置
