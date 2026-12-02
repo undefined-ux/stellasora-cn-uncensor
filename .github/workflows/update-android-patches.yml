@@ -1,0 +1,217 @@
+name: Update Android Patches & Release
+
+on:
+  schedule:
+    # Check CN & International Android CDN manifests every 6 hours (UTC)
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild and publish even if CDN version is unchanged"
+        required: false
+        type: boolean
+        default: false
+      run_discover:
+        description: "Also run unknown-asset discovery funnel and attach report"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Only check CDN versions without building or publishing a Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-android-patches
+  cancel-in-progress: false
+
+env:
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  check:
+    name: Check CDN Updates (Android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      needs_update: ${{ steps.check_update.outputs.needs_update }}
+      reason: ${{ steps.check_update.outputs.reason }}
+      tag: ${{ steps.check_update.outputs.tag }}
+      cn_game_ver: ${{ steps.check_update.outputs.cn_game_ver }}
+      cn_latest_res_ver: ${{ steps.check_update.outputs.cn_latest_res_ver }}
+      intl_latest_res_ver: ${{ steps.check_update.outputs.intl_latest_res_ver }}
+      candidates_sha256: ${{ steps.check_update.outputs.candidates_sha256 }}
+      candidate_count: ${{ steps.check_update.outputs.candidate_count }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync builder environment
+        working-directory: builder
+        run: uv sync --python 3.12
+
+      - name: Fetch previous Android patch release metadata
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PREV_TAG=$(gh release list --exclude-drafts --limit 50 --json tagName --jq 'map(select(.tagName | startswith("patch-and-"))) | .[0].tagName // empty')
+          if [ -n "$PREV_TAG" ]; then
+            echo "Found previous Android patch release: $PREV_TAG"
+            gh release download "$PREV_TAG" --pattern "release-meta.json" --output /tmp/prev-release-meta.json || rm -f /tmp/prev-release-meta.json
+          else
+            echo "No previous patch-and-* release found."
+          fi
+
+      - name: Scan CN & INTL Android manifests for updates
+        id: check_update
+        working-directory: builder
+        run: |
+          ARGS=(
+            check-update
+            --platform and
+            --cache-dir .cache/stella-builder
+            --out-json /tmp/update-check.json
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ -f /tmp/prev-release-meta.json ]; then
+            ARGS+=(--prev-meta /tmp/prev-release-meta.json)
+          fi
+          if [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          uv run stella-builder "${ARGS[@]}"
+
+      - name: Write check summary
+        run: |
+          {
+            echo "### Android CDN Resource Update Check"
+            echo ""
+            echo "- **Needs update**: \`${{ steps.check_update.outputs.needs_update }}\` (\`${{ steps.check_update.outputs.reason }}\`)"
+            echo "- **Target tag**: \`${{ steps.check_update.outputs.tag }}\`"
+            echo "- **CN**: \`GAME_VER=${{ steps.check_update.outputs.cn_game_ver }}\`, \`RES_VER=${{ steps.check_update.outputs.cn_latest_res_ver }}\`"
+            echo "- **INTL**: \`RES_VER=${{ steps.check_update.outputs.intl_latest_res_ver }}\`"
+            echo "- **Art diff candidates**: \`${{ steps.check_update.outputs.candidate_count }}\`"
+            echo "- **Candidates SHA-256**: \`${{ steps.check_update.outputs.candidates_sha256 }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-and-release:
+    name: Build Android Diff & Full Patch + Release
+    needs: check
+    if: needs.check.outputs.needs_update == 'true' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync builder environment
+        working-directory: builder
+        run: uv sync --python 3.12
+
+      - name: Run builder unit tests
+        working-directory: builder
+        run: uv run pytest -v
+
+      - name: Build Android Diff package (proxy-delta + routes.db)
+        working-directory: builder
+        run: |
+          uv run stella-builder build \
+            --platform and \
+            --mode proxy-delta \
+            --out-dir dist/android-diff \
+            --cache-dir .cache/stella-builder \
+            --workers 6 \
+            --negative-test first
+          uv run stella-builder verify dist/android-diff
+
+      - name: Build Android Full Patch package (full-pack + routes.db)
+        working-directory: builder
+        run: |
+          uv run stella-builder build \
+            --platform and \
+            --mode full-pack \
+            --out-dir dist/android-full \
+            --cache-dir .cache/stella-builder \
+            --workers 6 \
+            --negative-test first
+          uv run stella-builder verify dist/android-full
+
+      - name: Run unknown-asset discovery funnel (optional)
+        if: inputs.run_discover == true
+        working-directory: builder
+        run: |
+          uv run stella-builder discover \
+            --platform and \
+            --out-dir dist/discover-and \
+            --cache-dir .cache/stella-builder \
+            --workers 6 \
+            --no-previews
+
+      - name: Free CDN download cache before packaging
+        working-directory: builder
+        run: rm -rf .cache/stella-builder
+
+      - name: Package GitHub Release artifacts (Diff, Full, routes.db, checksums)
+        working-directory: builder
+        run: |
+          ARGS=(
+            package-release
+            --diff-dir dist/android-diff
+            --full-dir dist/android-full
+            --out-dir dist/release
+            --tag "${{ needs.check.outputs.tag }}"
+            --candidates-sha256 "${{ needs.check.outputs.candidates_sha256 }}"
+            --skip-verify
+          )
+          if [ -d dist/discover-and ]; then
+            ARGS+=(--discover-dir dist/discover-and)
+          fi
+          uv run stella-builder "${ARGS[@]}"
+          ls -lh dist/release
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check.outputs.tag }}
+          TITLE: "Android Patch v${{ needs.check.outputs.cn_game_ver }} (CN ${{ needs.check.outputs.cn_latest_res_ver }} / INTL ${{ needs.check.outputs.intl_latest_res_ver }})"
+        run: |
+          shopt -s nullglob
+          ASSETS=()
+          for f in builder/dist/release/*; do
+            if [ "$(basename "$f")" != "release-notes.md" ]; then
+              ASSETS+=("$f")
+            fi
+          done
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; updating assets and notes..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes-file builder/dist/release/release-notes.md \
+              --latest
+          else
+            echo "Creating new release $TAG..."
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "$TITLE" \
+              --notes-file builder/dist/release/release-notes.md \
+              --latest
+          fi
+
+      - name: Write release summary
+        run: cat builder/dist/release/release-notes.md >> "$GITHUB_STEP_SUMMARY"

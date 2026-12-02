@@ -1,0 +1,35 @@
+name: Builder Tests
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "builder/**"
+      - ".github/workflows/**"
+  pull_request:
+    paths:
+      - "builder/**"
+      - ".github/workflows/**"
+
+env:
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+
+jobs:
+  pytest:
+    name: Run stella-builder pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync & test
+        working-directory: builder
+        run: |
+          uv sync --python 3.12
+          uv run pytest -v
