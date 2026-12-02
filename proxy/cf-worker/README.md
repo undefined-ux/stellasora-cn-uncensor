@@ -13,13 +13,22 @@
   - 未修改官服资源 → 直接返回 `302` 跳转至国服官服 CDN（零 Worker 流量消耗）
   - 辅助端点：`/_router/releases/latest`、`/_router/download/<tag>/<asset>`
 
-## 自动部署配置（可选）
+- **多层熔断与防刷账单保护**：
+  - **Cloudflare 原生边缘限流器（免费内置）**：
+    - `IP_RATE_LIMITER`：单 IP 每 60 秒最多 `180` 次请求，超限返回 `429 Too Many Requests`（0 上游请求）。
+    - `GLOBAL_CIRCUIT_BREAKER`：全局突发每 60 秒超过 `1200` 次请求自动熔断并触发 `300s` 冷却。
+    - `DOWNLOAD_RATE_LIMITER`：`/_router/*` 下载接口单 IP 每 60 秒最多 `15` 次，防滥用刷流量。
+  - **实例级带宽预算与并发熔断**：单实例 60 秒内源站转发流量超过 `512 MiB`（`WINDOW_MAX_ORIGIN_BYTES`）或同时并发源站拉取超过 `12`（`MAX_CONCURRENT_ORIGIN_FETCHES`）自动熔断 `300s`。
+  - **紧急一键开关 & 降级动作**：环境变量 `EMERGENCY_BYPASS="true"` 可立即切断全部源站拉取；`CIRCUIT_BREAKER_ACTION` 默认 `"503"`（带 `Retry-After` 强制退避），也可切换 `"cn-fallback"`（302 跳转回官服 CDN）。
+  - **免费计划天然封顶**：当前账户为 Workers 免费版（100,000 req/day 硬上限、10 ms CPU 硬上限，超限自动停服不会产生超额计费）。
 
-- Worker 已通过 Cloudflare MCP 直接部署上线（Account ID `fb348df59895164d324d05ae794ac569`）。
-- 如需以后修改 `proxy/cf-worker/` 后由 GitHub Actions 自动重新部署，在 GitHub 仓库 Secrets 添加：
-  - `CF_ACCOUNT_ID`：`fb348df59895164d324d05ae794ac569`
-  - `CLOUDFLARE_API_TOKEN`：具有 `Workers Scripts: Edit` 权限的 API Token
-- 如需自定义域名（推荐国内直连），将域名托管到 Cloudflare 后在 `wrangler.toml` 取消注释 `routes` 即可。
+## 自动部署配置
+
+- **数据/补丁自动更新（已全自动、免配置）**：每次 `Update Android Patches & Release` 运行后自动刷新 `worker-and-latest`，Worker 在 `120s` 内自动加载新版本，无需重新部署 Worker。
+- **Worker 代码自动部署（二选一）**：
+  1. **GitHub Actions 自动部署（推荐）**：在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 仅需添加 **1 个 Secret**：
+     - `CLOUDFLARE_API_TOKEN`（权限选 `Edit Cloudflare Workers`；`account_id` 已写入 `wrangler.toml`）。
+  2. **Cloudflare Workers Builds 原生 Git 连接**：在 Cloudflare 控制台 → Workers → `stellasora-cn-uncensor-router` → **Settings → Build → Connect Git**，绑定本仓库并将 Root directory 设为 `proxy/cf-worker`。
 
 ## 本地测试
 

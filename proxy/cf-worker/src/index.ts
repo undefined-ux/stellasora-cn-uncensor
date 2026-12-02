@@ -1,25 +1,38 @@
 /**
- * Ultra-lightweight Zero-CPU Cloudflare Worker Router for Stella Sora CN Uncensor.
+ * Ultra-lightweight Zero-CPU Cloudflare Worker Router with Multi-Layer Circuit Breaker.
  *
- * Design ("storage over CPU time"):
- * - GitHub Actions pre-renders ALL full `.unity3d` patches, rewritten `/meta/{plat}.html`,
- *   rewritten `ss_{plat}.mani` / `p_*_m.*` manifests, and a tiny `worker-manifest.json`
- *   lookup table (no diff patching on Worker!).
- * - Supports TWO storage backends (zero-CPU streaming, Range/206/HEAD/ETag):
- *     1. Optional Cloudflare R2 (`PATCH_BUCKET` binding) when enabled
- *     2. Free GitHub Releases origin (`ASSETS_BASE_URL`, e.g. `worker-and-latest` release)
- *        cached & streamed at Cloudflare edge (zero credit card / zero R2 needed!)
- * - Unmodified official CN assets immediately `302` redirect to CN official CDN.
+ * Cost-protection & anti-spike layers:
+ *   1. Native Cloudflare Edge Rate Limiters (`IP_RATE_LIMITER`, `GLOBAL_CIRCUIT_BREAKER`,
+ *      `DOWNLOAD_RATE_LIMITER`) with built-in `mitigation_timeout` cooldowns (free, 0 extra billing).
+ *   2. In-isolate origin concurrency cap (`MAX_CONCURRENT_ORIGIN_FETCHES`) to stop thundering herds.
+ *   3. In-isolate sliding-window origin byte budget (`WINDOW_MAX_ORIGIN_BYTES` / 60s) with
+ *      automatic cooldown (`CIRCUIT_COOLDOWN_SECONDS`).
+ *   4. Manual kill switch (`EMERGENCY_BYPASS=true`) + configurable fuse action (`503` or `cn-fallback`).
+ *   5. Pre-rendered full patches (no diff, no AES/Protobuf/MD5 in Worker) + `[limits] cpu_ms = 10`.
  */
+
+export interface RateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
 
 export interface Env {
   PATCH_BUCKET?: R2Bucket;
+  IP_RATE_LIMITER?: RateLimitBinding;
+  GLOBAL_CIRCUIT_BREAKER?: RateLimitBinding;
+  DOWNLOAD_RATE_LIMITER?: RateLimitBinding;
   ASSETS_BASE_URL?: string;
   CN_CDN_BASE?: string;
   R2_PREFIX?: string;
   PASSTHROUGH_MODE?: string;
   CACHE_TTL_SECONDS?: string;
   GITHUB_REPO?: string;
+  // Circuit breaker & traffic guard configuration
+  EMERGENCY_BYPASS?: string;
+  CIRCUIT_BREAKER_ACTION?: string; // "503" (default) | "cn-fallback"
+  CIRCUIT_COOLDOWN_SECONDS?: string; // default 300
+  WINDOW_MAX_ORIGIN_BYTES?: string; // default 536870912 (512 MiB / 60s per isolate)
+  MAX_CONCURRENT_ORIGIN_FETCHES?: string; // default 12
+  DISABLE_RELEASE_PROXY?: string; // "true" to disable /_router/download/*
 }
 
 export interface WorkerRouteEntry {
@@ -63,6 +76,7 @@ const DEFAULT_GITHUB_REPO = "undefined-ux/stellasora-cn-uncensor";
 const SUPPORTED_PLATFORMS = new Set(["and", "win", "ios"]);
 const FOLDER_HASH_RE = /^[0-9a-f]{32}$/;
 const PATCH_NEW_ASSET_RE = /^p_(\d+)_[nN]\.(.+)$/;
+const BYTE_WINDOW_MS = 60_000;
 
 interface CachedManifest {
   doc: WorkerManifest | null;
@@ -71,15 +85,34 @@ interface CachedManifest {
   loadedAt: number;
 }
 
+interface IsolateFuseState {
+  windowStartMs: number;
+  windowOriginBytes: number;
+  trippedUntilMs: number;
+  tripReason: string | null;
+  inFlightOrigin: number;
+}
+
 const manifestCache = new Map<string, CachedManifest>();
+const fuseState: IsolateFuseState = {
+  windowStartMs: 0,
+  windowOriginBytes: 0,
+  trippedUntilMs: 0,
+  tripReason: null,
+  inFlightOrigin: 0,
+};
 
 function normalizeBase(url: string | undefined, fallback: string): string {
   return (url && url.trim() ? url.trim() : fallback).replace(/\/+$/, "");
 }
 
+function parsePositiveInt(val: string | undefined, fallback: number): number {
+  const n = Number.parseInt(val ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 function getCacheTtlMs(env: Env): number {
-  const sec = Number.parseInt(env.CACHE_TTL_SECONDS ?? "120", 10);
-  return (Number.isFinite(sec) && sec > 0 ? sec : 120) * 1000;
+  return parsePositiveInt(env.CACHE_TTL_SECONDS, 120) * 1000;
 }
 
 function getPlatformPrefix(env: Env, platform: string): string {
@@ -96,6 +129,128 @@ function getAssetsBaseUrl(env: Env, platform: string): string | null {
   return `https://github.com/${repo}/releases/download/worker-${platform}-latest`;
 }
 
+function getClientIp(request: Request): string {
+  return (
+    request.headers.get("CF-Connecting-IP") ||
+    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+    "unknown"
+  );
+}
+
+function checkIsolateByteFuse(env: Env, now: number): string | null {
+  if (fuseState.trippedUntilMs > now) {
+    return fuseState.tripReason || "isolate-byte-budget";
+  }
+  if (fuseState.trippedUntilMs > 0 && fuseState.trippedUntilMs <= now) {
+    fuseState.trippedUntilMs = 0;
+    fuseState.tripReason = null;
+  }
+  if (now - fuseState.windowStartMs >= BYTE_WINDOW_MS) {
+    fuseState.windowStartMs = now;
+    fuseState.windowOriginBytes = 0;
+  }
+  return null;
+}
+
+function recordOriginBytes(env: Env, bytes: number): void {
+  if (!Number.isFinite(bytes) || bytes <= 0) return;
+  const now = Date.now();
+  if (now - fuseState.windowStartMs >= BYTE_WINDOW_MS) {
+    fuseState.windowStartMs = now;
+    fuseState.windowOriginBytes = 0;
+  }
+  fuseState.windowOriginBytes += bytes;
+  const maxBytes = parsePositiveInt(env.WINDOW_MAX_ORIGIN_BYTES, 512 * 1024 * 1024);
+  if (fuseState.windowOriginBytes >= maxBytes) {
+    const cooldownMs = parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, 300) * 1000;
+    fuseState.trippedUntilMs = now + cooldownMs;
+    fuseState.tripReason = `byte-budget-exceeded:${fuseState.windowOriginBytes}`;
+  }
+}
+
+function buildCircuitOpenResponse(
+  reason: string,
+  env: Env,
+  fallbackCnUrl: string | null,
+  statusCode: number = 503,
+): Response {
+  const action = (env.CIRCUIT_BREAKER_ACTION ?? "503").toLowerCase();
+  const retryAfter = String(parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, 300));
+
+  if (statusCode !== 429 && action === "cn-fallback" && fallbackCnUrl) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: fallbackCnUrl,
+        "Cache-Control": "no-store",
+        "X-Circuit-Breaker": `cn-fallback:${reason}`,
+      },
+    });
+  }
+
+  return Response.json(
+    {
+      error: statusCode === 429 ? "rate_limited" : "circuit_breaker_open",
+      reason,
+      retryAfterSeconds: Number.parseInt(retryAfter, 10),
+    },
+    {
+      status: statusCode,
+      headers: {
+        "Retry-After": retryAfter,
+        "Cache-Control": "no-store",
+        "X-Circuit-Breaker": reason,
+      },
+    },
+  );
+}
+
+async function checkCircuitBreaker(
+  request: Request,
+  env: Env,
+  kind: "game" | "download",
+  fallbackCnUrl: string | null,
+): Promise<Response | null> {
+  // 1. Manual emergency kill switch
+  if ((env.EMERGENCY_BYPASS ?? "").toLowerCase() === "true") {
+    return buildCircuitOpenResponse("emergency-bypass", env, fallbackCnUrl, 503);
+  }
+
+  // 2. Isolate-level byte-budget fuse
+  const now = Date.now();
+  const isolateReason = checkIsolateByteFuse(env, now);
+  if (isolateReason) {
+    return buildCircuitOpenResponse(isolateReason, env, fallbackCnUrl, 503);
+  }
+
+  // 3. Cloudflare Native Edge Global Burst Circuit Breaker (free binding)
+  if (env.GLOBAL_CIRCUIT_BREAKER) {
+    const globalRes = await env.GLOBAL_CIRCUIT_BREAKER.limit({ key: "global" });
+    if (!globalRes.success) {
+      const cooldownMs = parsePositiveInt(env.CIRCUIT_COOLDOWN_SECONDS, 300) * 1000;
+      fuseState.trippedUntilMs = now + cooldownMs;
+      fuseState.tripReason = "global-burst-limit";
+      return buildCircuitOpenResponse("global-burst-limit", env, fallbackCnUrl, 503);
+    }
+  }
+
+  // 4. Cloudflare Native Edge Per-IP Rate Limiter (free binding)
+  const ip = getClientIp(request);
+  if (kind === "download" && env.DOWNLOAD_RATE_LIMITER) {
+    const dlRes = await env.DOWNLOAD_RATE_LIMITER.limit({ key: `dl:${ip}` });
+    if (!dlRes.success) {
+      return buildCircuitOpenResponse("download-ip-rate-limit", env, null, 429);
+    }
+  } else if (env.IP_RATE_LIMITER) {
+    const ipRes = await env.IP_RATE_LIMITER.limit({ key: `ip:${ip}` });
+    if (!ipRes.success) {
+      return buildCircuitOpenResponse("ip-rate-limit", env, null, 429);
+    }
+  }
+
+  return null;
+}
+
 async function loadWorkerManifest(env: Env, platform: string): Promise<CachedManifest> {
   const now = Date.now();
   const ttlMs = getCacheTtlMs(env);
@@ -104,7 +259,6 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
     return cached;
   }
 
-  // 1. Prefer R2 if bound
   if (env.PATCH_BUCKET) {
     const key = `${getPlatformPrefix(env, platform)}/worker-manifest.json`;
     const obj = await env.PATCH_BUCKET.get(key);
@@ -121,13 +275,12 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
     }
   }
 
-  // 2. Fallback to GitHub Release flat static origin
   const assetsBase = getAssetsBaseUrl(env, platform);
   if (assetsBase) {
     const manifestUrl = `${assetsBase}/worker-manifest.json`;
     try {
       const resp = await fetch(manifestUrl, {
-        headers: { "User-Agent": "stellasora-cf-router/2.1" },
+        headers: { "User-Agent": "stellasora-cf-router/2.2" },
         redirect: "follow",
         cf: { cacheEverything: true, cacheTtl: 60 },
       } as RequestInit);
@@ -143,7 +296,7 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
         return entry;
       }
     } catch {
-      // Fall through cleanly to CN CDN passthrough
+      // Fall through cleanly
     }
   }
 
@@ -229,6 +382,7 @@ function parseRangeHeader(
 
 async function serveR2Object(
   request: Request,
+  env: Env,
   bucket: R2Bucket,
   key: string,
   contentType: string,
@@ -270,6 +424,7 @@ async function serveR2Object(
       range: { offset: parsed.offset, length: parsed.length },
     });
     if (!partial) return null;
+    recordOriginBytes(env, parsed.length);
     return new Response(partial.body, {
       status: 206,
       headers: {
@@ -282,6 +437,7 @@ async function serveR2Object(
 
   const obj = await bucket.get(key);
   if (!obj) return null;
+  recordOriginBytes(env, obj.size);
   return new Response(obj.body, {
     status: 200,
     headers: { ...baseHeaders, "Content-Length": String(obj.size) },
@@ -290,46 +446,63 @@ async function serveR2Object(
 
 async function serveRemoteAsset(
   request: Request,
+  env: Env,
   assetUrl: string,
   contentType: string,
   cacheControl: string,
   edgeCacheTtl: number,
   actionHeader: string,
+  fallbackCnUrl: string | null,
   etag?: string,
 ): Promise<Response | null> {
-  const reqHeaders = new Headers({ "User-Agent": "stellasora-cf-router/2.1" });
-  const rangeHeader = request.headers.get("Range");
-  if (rangeHeader) {
-    reqHeaders.set("Range", rangeHeader);
-  }
-  const upstream = await fetch(assetUrl, {
-    method: request.method,
-    headers: reqHeaders,
-    redirect: "follow",
-    cf: rangeHeader ? undefined : { cacheEverything: true, cacheTtl: edgeCacheTtl },
-  } as RequestInit);
-
-  if (!upstream.ok && upstream.status !== 206) {
-    return null;
+  const maxConcurrent = parsePositiveInt(env.MAX_CONCURRENT_ORIGIN_FETCHES, 12);
+  if (fuseState.inFlightOrigin >= maxConcurrent) {
+    return buildCircuitOpenResponse("origin-concurrency-limit", env, fallbackCnUrl, 503);
   }
 
-  const outHeaders = new Headers();
-  outHeaders.set("Content-Type", contentType);
-  outHeaders.set("Accept-Ranges", "bytes");
-  outHeaders.set("Cache-Control", cacheControl);
-  outHeaders.set("X-Router-Action", actionHeader);
-  if (etag) {
-    outHeaders.set("ETag", `"${etag}"`);
-  }
-  for (const h of ["Content-Length", "Content-Range"]) {
-    const val = upstream.headers.get(h);
-    if (val) outHeaders.set(h, val);
-  }
+  fuseState.inFlightOrigin++;
+  try {
+    const reqHeaders = new Headers({ "User-Agent": "stellasora-cf-router/2.2" });
+    const rangeHeader = request.headers.get("Range");
+    if (rangeHeader) {
+      reqHeaders.set("Range", rangeHeader);
+    }
+    const upstream = await fetch(assetUrl, {
+      method: request.method,
+      headers: reqHeaders,
+      redirect: "follow",
+      cf: rangeHeader ? undefined : { cacheEverything: true, cacheTtl: edgeCacheTtl },
+    } as RequestInit);
 
-  return new Response(request.method === "HEAD" ? null : upstream.body, {
-    status: upstream.status,
-    headers: outHeaders,
-  });
+    if (!upstream.ok && upstream.status !== 206) {
+      return null;
+    }
+
+    const contentLength = Number.parseInt(upstream.headers.get("Content-Length") ?? "0", 10);
+    if (request.method !== "HEAD" && Number.isFinite(contentLength) && contentLength > 0) {
+      recordOriginBytes(env, contentLength);
+    }
+
+    const outHeaders = new Headers();
+    outHeaders.set("Content-Type", contentType);
+    outHeaders.set("Accept-Ranges", "bytes");
+    outHeaders.set("Cache-Control", cacheControl);
+    outHeaders.set("X-Router-Action", actionHeader);
+    if (etag) {
+      outHeaders.set("ETag", `"${etag}"`);
+    }
+    for (const h of ["Content-Length", "Content-Range"]) {
+      const val = upstream.headers.get(h);
+      if (val) outHeaders.set(h, val);
+    }
+
+    return new Response(request.method === "HEAD" ? null : upstream.body, {
+      status: upstream.status,
+      headers: outHeaders,
+    });
+  } finally {
+    fuseState.inFlightOrigin = Math.max(0, fuseState.inFlightOrigin - 1);
+  }
 }
 
 async function passthroughChina(
@@ -349,7 +522,7 @@ async function passthroughChina(
     });
   }
 
-  const headers = new Headers({ "User-Agent": "stellasora-cf-router/2.1" });
+  const headers = new Headers({ "User-Agent": "stellasora-cf-router/2.2" });
   for (const h of ["Range", "If-Range", "If-None-Match", "If-Modified-Since"]) {
     const val = request.headers.get(h);
     if (val) headers.set(h, val);
@@ -369,13 +542,16 @@ async function passthroughChina(
   });
 }
 
-async function handleReleaseHelper(url: URL, env: Env, method: string): Promise<Response> {
+async function handleReleaseHelper(request: Request, url: URL, env: Env): Promise<Response> {
+  const blocked = await checkCircuitBreaker(request, env, "download", null);
+  if (blocked) return blocked;
+
   const repo = env.GITHUB_REPO?.trim() || DEFAULT_GITHUB_REPO;
 
   if (url.pathname === "/_router/releases/latest") {
     const apiResp = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=20`, {
       headers: {
-        "User-Agent": "stellasora-cf-router/2.1",
+        "User-Agent": "stellasora-cf-router/2.2",
         Accept: "application/vnd.github+json",
       },
     });
@@ -412,16 +588,23 @@ async function handleReleaseHelper(url: URL, env: Env, method: string): Promise<
 
   const dlMatch = /^\/_router\/download\/([^/]+)\/([^/]+)$/.exec(url.pathname);
   if (dlMatch) {
+    if ((env.DISABLE_RELEASE_PROXY ?? "").toLowerCase() === "true") {
+      return Response.json({ error: "release_proxy_disabled" }, { status: 403 });
+    }
     const [, tag, asset] = dlMatch;
     const ghUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
     const resp = await fetch(ghUrl, {
-      method,
-      headers: { "User-Agent": "stellasora-cf-router/2.1" },
+      method: request.method,
+      headers: { "User-Agent": "stellasora-cf-router/2.2" },
       redirect: "follow",
     });
+    const contentLength = Number.parseInt(resp.headers.get("Content-Length") ?? "0", 10);
+    if (request.method !== "HEAD" && Number.isFinite(contentLength) && contentLength > 0) {
+      recordOriginBytes(env, contentLength);
+    }
     const outHeaders = new Headers(resp.headers);
     outHeaders.set("X-Router-Action", "github-release-proxy");
-    return new Response(method === "HEAD" ? null : resp.body, {
+    return new Response(request.method === "HEAD" ? null : resp.body, {
       status: resp.status,
       headers: outHeaders,
     });
@@ -439,9 +622,11 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   const cnBase = normalizeBase(env.CN_CDN_BASE, DEFAULT_CN_BASE);
   const passthroughMode = (env.PASSTHROUGH_MODE ?? "redirect").toLowerCase();
 
-  // 1. Health & diagnostic status
+  // 1. Health & diagnostic status (never blocked by fuse so monitoring always works)
   if (url.pathname === "/" || url.pathname === "/health" || url.pathname === "/_router/status") {
     const loaded = await loadWorkerManifest(env, "and");
+    const now = Date.now();
+    const isolateFuseActive = fuseState.trippedUntilMs > now;
     return Response.json(
       {
         status: "ok",
@@ -451,6 +636,21 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         r2Bound: Boolean(env.PATCH_BUCKET),
         assetsSource: loaded.source,
         passthroughMode,
+        circuitBreaker: {
+          emergencyBypass: (env.EMERGENCY_BYPASS ?? "").toLowerCase() === "true",
+          action: (env.CIRCUIT_BREAKER_ACTION ?? "503").toLowerCase(),
+          nativeLimitersBound: {
+            ip: Boolean(env.IP_RATE_LIMITER),
+            global: Boolean(env.GLOBAL_CIRCUIT_BREAKER),
+            download: Boolean(env.DOWNLOAD_RATE_LIMITER),
+          },
+          isolateFuseTripped: isolateFuseActive,
+          isolateTripReason: isolateFuseActive ? fuseState.tripReason : null,
+          windowOriginBytes: fuseState.windowOriginBytes,
+          windowMaxOriginBytes: parsePositiveInt(env.WINDOW_MAX_ORIGIN_BYTES, 512 * 1024 * 1024),
+          inFlightOrigin: fuseState.inFlightOrigin,
+          maxConcurrentOrigin: parsePositiveInt(env.MAX_CONCURRENT_ORIGIN_FETCHES, 12),
+        },
         builtAtUtc: loaded.doc?.built_at_utc ?? null,
         cn: loaded.doc?.cn ?? null,
         foreign: loaded.doc?.foreign ?? null,
@@ -461,17 +661,22 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   }
 
   if (url.pathname.startsWith("/_router/")) {
-    return handleReleaseHelper(url, env, request.method);
+    return handleReleaseHelper(request, url, env);
   }
 
-  // 2. Pre-rendered `/meta/{and,win,ios}.html` (0 ms crypto!)
+  // 2. Pre-rendered `/meta/{and,win,ios}.html`
   const metaMatch = /^\/meta\/(and|win|ios)\.html$/.exec(url.pathname);
   if (metaMatch) {
     const platform = metaMatch[1];
+    const cnMetaUrl = `${cnBase}/meta/${platform}.html${url.search}`;
+    const blocked = await checkCircuitBreaker(request, env, "game", cnMetaUrl);
+    if (blocked) return blocked;
+
     if (env.PATCH_BUCKET) {
       const key = `${getPlatformPrefix(env, platform)}/meta/${platform}.html`;
       const r2Resp = await serveR2Object(
         request,
+        env,
         env.PATCH_BUCKET,
         key,
         "application/octet-stream",
@@ -484,15 +689,17 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (assetsBase) {
       const ghResp = await serveRemoteAsset(
         request,
+        env,
         `${assetsBase}/meta--${platform}.html`,
         "application/octet-stream",
         "public, max-age=60",
         60,
         "origin-prerendered-meta",
+        cnMetaUrl,
       );
       if (ghResp) return ghResp;
     }
-    return passthroughChina(request, `${cnBase}/meta/${platform}.html${url.search}`, passthroughMode, "cn-meta-fallback");
+    return passthroughChina(request, cnMetaUrl, passthroughMode, "cn-meta-fallback");
   }
 
   // 3. `/res/{plat}/...`, `/{plat}/...`, or `/<ver>/<hash>/<file>`
@@ -503,6 +710,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
   const { platform, filename, cnRelativePath } = parsed;
   const cnUrl = `${cnBase}${cnRelativePath}${url.search}`;
+  const blocked = await checkCircuitBreaker(request, env, "game", cnUrl);
+  if (blocked) return blocked;
+
   const loaded = await loadWorkerManifest(env, platform);
   const prefix = getPlatformPrefix(env, platform);
   const assetsBase = getAssetsBaseUrl(env, platform);
@@ -512,6 +722,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (env.PATCH_BUCKET) {
       const r2Resp = await serveR2Object(
         request,
+        env,
         env.PATCH_BUCKET,
         `${prefix}/manifests/${filename}`,
         "text/plain; charset=utf-8",
@@ -523,11 +734,13 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (assetsBase) {
       const ghResp = await serveRemoteAsset(
         request,
+        env,
         `${assetsBase}/manifest--${encodeURIComponent(filename)}`,
         "text/plain; charset=utf-8",
         "public, max-age=60",
         60,
         "origin-prerendered-manifest",
+        cnUrl,
       );
       if (ghResp) return ghResp;
     }
@@ -541,6 +754,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (env.PATCH_BUCKET) {
       const r2Resp = await serveR2Object(
         request,
+        env,
         env.PATCH_BUCKET,
         `${prefix}/${route.r2Key.replace(/^\/+/, "")}`,
         "application/octet-stream",
@@ -553,11 +767,13 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     if (assetsBase) {
       const ghResp = await serveRemoteAsset(
         request,
+        env,
         `${assetsBase}/${encodeURIComponent(routeKey)}`,
         "application/octet-stream",
         "public, max-age=3600",
         3600,
         "origin-full-patch",
+        cnUrl,
         route.md5,
       );
       if (ghResp) return ghResp;
@@ -570,6 +786,11 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
 export function resetCachesForTest(): void {
   manifestCache.clear();
+  fuseState.windowStartMs = 0;
+  fuseState.windowOriginBytes = 0;
+  fuseState.trippedUntilMs = 0;
+  fuseState.tripReason = null;
+  fuseState.inFlightOrigin = 0;
 }
 
 export default {

@@ -36,15 +36,15 @@ jobs:
           npm install --no-audit --no-fund
           npm run typecheck
 
-      - name: Deploy to Cloudflare Workers (when secrets configured)
+      - name: Deploy to Cloudflare Workers
         if: github.event_name != 'pull_request'
         working-directory: proxy/cf-worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || 'fb348df59895164d324d05ae794ac569' }}
         run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "CLOUDFLARE_API_TOKEN or CF_ACCOUNT_ID not configured; skipping deploy."
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::CLOUDFLARE_API_TOKEN secret is not set; skipping automatic wrangler deploy. Add CLOUDFLARE_API_TOKEN in repository Secrets to enable push auto-deploy."
             exit 0
           fi
           npx wrangler deploy

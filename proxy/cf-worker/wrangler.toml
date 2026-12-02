@@ -4,11 +4,32 @@ account_id = "fb348df59895164d324d05ae794ac569"
 compatibility_date = "2026-12-02"
 workers_dev = true
 
+# Note: Cloudflare Workers Free Plan already hard-caps CPU at 10ms/request and 100k req/day.
+# If you later upgrade to Workers Paid, uncomment [limits] below to enforce a 10ms CPU cap:
+# [limits]
+# cpu_ms = 10
+
 [observability]
 enabled = true
 
 [observability.traces]
 enabled = true
+
+# Native Cloudflare Edge Rate Limiters & Circuit Breakers (included free with Workers)
+[[ratelimits]]
+name = "IP_RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 180, period = 60 }
+
+[[ratelimits]]
+name = "GLOBAL_CIRCUIT_BREAKER"
+namespace_id = "1002"
+simple = { limit = 1200, period = 60 }
+
+[[ratelimits]]
+name = "DOWNLOAD_RATE_LIMITER"
+namespace_id = "1003"
+simple = { limit = 15, period = 60 }
 
 # Optional: bind a custom domain if you add a zone to Cloudflare later
 # routes = [
@@ -22,10 +43,19 @@ enabled = true
 
 [vars]
 CN_CDN_BASE = "https://nova-static.yostar.cn"
-# Pre-rendered full-patch origin (uses free GitHub Release `worker-{platform}-latest` by default;
-# if R2 PATCH_BUCKET is bound later, R2 takes priority automatically)
 ASSETS_BASE_URL = "https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/worker-{platform}-latest"
 R2_PREFIX = ""
 PASSTHROUGH_MODE = "redirect"
 CACHE_TTL_SECONDS = "120"
 GITHUB_REPO = "undefined-ux/stellasora-cn-uncensor"
+# Circuit breaker settings:
+# - EMERGENCY_BYPASS: set "true" to immediately halt all origin traffic
+# - CIRCUIT_BREAKER_ACTION: "503" (default, hard stop with Retry-After) or "cn-fallback" (302 to CN CDN)
+# - WINDOW_MAX_ORIGIN_BYTES: 536870912 = 512 MiB per 60s per isolate
+# - CIRCUIT_COOLDOWN_SECONDS: 300 = 5 minutes cooldown after fuse trips
+EMERGENCY_BYPASS = "false"
+CIRCUIT_BREAKER_ACTION = "503"
+CIRCUIT_COOLDOWN_SECONDS = "300"
+WINDOW_MAX_ORIGIN_BYTES = "536870912"
+MAX_CONCURRENT_ORIGIN_FETCHES = "12"
+DISABLE_RELEASE_PROXY = "false"

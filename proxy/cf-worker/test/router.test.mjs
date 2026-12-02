@@ -192,4 +192,101 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("enforces IP rate limit (429), global burst circuit breaker (503 / cn-fallback), byte-budget fuse, and kill switch", async () => {
+    resetCachesForTest();
+    const hash = "73787d6612412a5fcc174839413f276d";
+    const fullBundleBytes = new Uint8Array(64).fill(65);
+    const workerManifest = {
+      schema: 1,
+      mode: "prerendered-full",
+      platform: "and",
+      built_at_utc: "2026-12-02T19:00:00Z",
+      cn: { gameVersion: "2.1.1", baseResVer: "1", latestResVer: "2", patchCount: 1, totalManifestAssets: 1 },
+      foreign: { region: "intl", gameVersion: "2.1.1", baseResVer: "1", latestResVer: "2", patchCount: 1, totalManifestAssets: 1 },
+      summary: { totalFullAssets: 1, totalFullBytes: 64, prerenderedManifests: 0, metaIndexBytes: 0 },
+      manifests: [],
+      routes: {
+        "icon-0.unity3d": { r2Key: "data/full/icon-0.unity3d", md5: "a".repeat(32), size: 64 },
+      },
+    };
+    const store = new Map([
+      ["and/worker-manifest.json", new TextEncoder().encode(JSON.stringify(workerManifest))],
+      ["and/data/full/icon-0.unity3d", fullBundleBytes],
+    ]);
+
+    // 1. Per-IP rate limit -> 429
+    const r429 = await handleRequest(
+      new Request(`https://router.example/res/and/140/${hash}/icon-0.unity3d`, {
+        headers: { "CF-Connecting-IP": "1.2.3.4" },
+      }),
+      {
+        PATCH_BUCKET: makeFakeR2Bucket(store),
+        IP_RATE_LIMITER: { async limit() { return { success: false }; } },
+      },
+    );
+    assert.equal(r429.status, 429);
+    assert.equal(r429.headers.get("X-Circuit-Breaker"), "ip-rate-limit");
+
+    // 2. Global burst circuit breaker (default 503)
+    const r503 = await handleRequest(
+      new Request(`https://router.example/res/and/140/${hash}/icon-0.unity3d`),
+      {
+        PATCH_BUCKET: makeFakeR2Bucket(store),
+        GLOBAL_CIRCUIT_BREAKER: { async limit() { return { success: false }; } },
+        CIRCUIT_BREAKER_ACTION: "503",
+      },
+    );
+    assert.equal(r503.status, 503);
+    assert.equal(r503.headers.get("X-Circuit-Breaker"), "global-burst-limit");
+
+    // 3. Global burst with cn-fallback -> 302 to CN official CDN
+    const r302 = await handleRequest(
+      new Request(`https://router.example/res/and/140/${hash}/icon-0.unity3d`),
+      {
+        PATCH_BUCKET: makeFakeR2Bucket(store),
+        GLOBAL_CIRCUIT_BREAKER: { async limit() { return { success: false }; } },
+        CIRCUIT_BREAKER_ACTION: "cn-fallback",
+      },
+    );
+    assert.equal(r302.status, 302);
+    assert.equal(
+      r302.headers.get("Location"),
+      `https://nova-static.yostar.cn/res/and/140/${hash}/icon-0.unity3d`,
+    );
+
+    // 4. Emergency kill switch -> 503
+    const rKill = await handleRequest(
+      new Request(`https://router.example/res/and/140/${hash}/icon-0.unity3d`),
+      { PATCH_BUCKET: makeFakeR2Bucket(store), EMERGENCY_BYPASS: "true" },
+    );
+    assert.equal(rKill.status, 503);
+    assert.equal(rKill.headers.get("X-Circuit-Breaker"), "emergency-bypass");
+
+    // 5. Isolate byte-budget fuse: first 64B request succeeds and trips 50B budget; second request blocked with 503
+    resetCachesForTest();
+    const byteEnv = {
+      PATCH_BUCKET: makeFakeR2Bucket(store),
+      WINDOW_MAX_ORIGIN_BYTES: "50",
+      CIRCUIT_COOLDOWN_SECONDS: "300",
+    };
+    const first = await handleRequest(
+      new Request(`https://router.example/res/and/140/${hash}/icon-0.unity3d`),
+      byteEnv,
+    );
+    assert.equal(first.status, 200);
+
+    const second = await handleRequest(
+      new Request(`https://router.example/res/and/140/${hash}/icon-0.unity3d`),
+      byteEnv,
+    );
+    assert.equal(second.status, 503);
+    assert.match(second.headers.get("X-Circuit-Breaker") || "", /^byte-budget-exceeded:/);
+
+    // 6. /health remains 200 and reports isolateFuseTripped=true
+    const health = await handleRequest(new Request("https://router.example/health"), byteEnv);
+    assert.equal(health.status, 200);
+    const healthJson = await health.json();
+    assert.equal(healthJson.circuitBreaker.isolateFuseTripped, true);
+  });
 });
