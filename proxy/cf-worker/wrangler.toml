@@ -2,7 +2,7 @@ name = "stellasora-cn-uncensor-router"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
 
-# Uncomment and fill in your Cloudflare Account ID (or pass via CLOUDFLARE_ACCOUNT_ID secret in CI)
+# Uncomment and fill in your Cloudflare Account ID (or pass via CF_ACCOUNT_ID secret in CI)
 # account_id = "YOUR_CLOUDFLARE_ACCOUNT_ID"
 
 # Uncomment to bind a custom domain (recommended for China mainland accessibility)
@@ -10,7 +10,8 @@ compatibility_date = "2026-11-01"
 #   { pattern = "res.yourdomain.com/*", zone_name = "yourdomain.com" }
 # ]
 
-# R2 bucket storing `and/proxy-routes.json` and `and/data/full/*.unity3d`
+# R2 bucket storing pre-rendered full patch site (`and/meta/and.html`, `and/manifests/*`,
+# `and/data/full/*.unity3d`, `and/worker-manifest.json`) — zero diff, zero Worker CPU!
 # Create via: npx wrangler r2 bucket create stellasora-patches
 [[r2_buckets]]
 binding = "PATCH_BUCKET"
@@ -18,14 +19,11 @@ bucket_name = "stellasora-patches"
 
 [vars]
 CN_CDN_BASE = "https://nova-static.yostar.cn"
-INTL_CDN_BASE = "https://nova-static.stargazer-games.com"
-# Prefix inside R2 bucket (matches GitHub Action R2 sync path: `and/...`)
-R2_PREFIX = "and"
-# How to serve `alias` routes: "proxy" (stream through Worker) or "redirect" (HTTP 302 to INTL CDN)
-ALIAS_MODE = "proxy"
-# How to serve non-routed CN assets: "proxy" or "redirect" (HTTP 302 to CN CDN saves Worker bandwidth)
+# Optional root prefix inside R2 bucket (empty means `and/...`, `win/...` at bucket root)
+R2_PREFIX = ""
+# Non-routed official CN assets: "redirect" (302 to CN CDN, zero Worker egress) or "proxy"
 PASSTHROUGH_MODE = "redirect"
-# Snapshot & route cache TTL in seconds inside Worker memory
-CACHE_TTL_SECONDS = "180"
+# In-memory TTL (seconds) for tiny worker-manifest.json
+CACHE_TTL_SECONDS = "120"
 # GitHub repository for `/_router/releases/*` helper endpoints
 GITHUB_REPO = "undefined-ux/stellasora-cn-uncensor"

@@ -59,7 +59,8 @@ uv run stella-builder build --platform and --mode full-pack --out-dir out/full-a
 # 8. 轻量差分模式（alias + SSPATCH1 deltas + routes.db，适合 Android 端 diff 发布）
 uv run stella-builder build --platform and --mode proxy-delta --out-dir out/diff-and --workers 4
 
-# 9. 自动检测 CDN 更新并打包 GitHub Release 产物（Android diff + 完整 patch + 独立 routes.db）
+# 9. 自动检测 CDN 更新、打包 GitHub Release 产物与导出 CF Worker R2 预生成包
 uv run stella-builder check-update --platform and --prev-meta prev-release-meta.json --out-json out/update-check.json
 uv run stella-builder package-release --diff-dir out/diff-and --full-dir out/full-and --out-dir out/release
+uv run stella-builder export-worker --full-dir out/full-and --out-dir out/r2-site
 ```

@@ -62,7 +62,7 @@ jobs:
           python-version: "3.12"
 
       - name: Sync builder environment
-        working-directory: builder
+        working-directory: proxy/builder
         run: uv sync --python 3.12
 
       - name: Fetch previous Android patch release metadata
@@ -79,7 +79,7 @@ jobs:
 
       - name: Scan CN & INTL Android manifests for updates
         id: check_update
-        working-directory: builder
+        working-directory: proxy/builder
         run: |
           ARGS=(
             check-update
@@ -110,7 +110,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-and-release:
-    name: Build Android Diff & Full Patch + Release
+    name: Build Android Diff & Full Patch + R2 Sync + Release
     needs: check
     if: needs.check.outputs.needs_update == 'true' && inputs.dry_run != true
     runs-on: ubuntu-latest
@@ -125,15 +125,15 @@ jobs:
           python-version: "3.12"
 
       - name: Sync builder environment
-        working-directory: builder
+        working-directory: proxy/builder
         run: uv sync --python 3.12
 
       - name: Run builder unit tests
-        working-directory: builder
+        working-directory: proxy/builder
         run: uv run pytest -v
 
       - name: Build Android Diff package (proxy-delta + routes.db)
-        working-directory: builder
+        working-directory: proxy/builder
         run: |
           uv run stella-builder build \
             --platform and \
@@ -145,7 +145,7 @@ jobs:
           uv run stella-builder verify dist/android-diff
 
       - name: Build Android Full Patch package (full-pack + routes.db)
-        working-directory: builder
+        working-directory: proxy/builder
         run: |
           uv run stella-builder build \
             --platform and \
@@ -156,9 +156,17 @@ jobs:
             --negative-test first
           uv run stella-builder verify dist/android-full
 
+      - name: Export pre-rendered zero-CPU R2 site (full .unity3d + rewritten /meta & manifests)
+        working-directory: proxy/builder
+        run: |
+          uv run stella-builder export-worker \
+            --full-dir dist/android-full \
+            --out-dir dist/r2-site \
+            --cache-dir .cache/stella-builder
+
       - name: Run unknown-asset discovery funnel (optional)
         if: inputs.run_discover == true
-        working-directory: builder
+        working-directory: proxy/builder
         run: |
           uv run stella-builder discover \
             --platform and \
@@ -167,7 +175,7 @@ jobs:
             --workers 6 \
             --no-previews
 
-      - name: Sync full overlays & proxy-routes.json to Cloudflare R2 (optional)
+      - name: Sync pre-rendered full patch site to Cloudflare R2 (optional)
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
@@ -180,27 +188,42 @@ jobs:
             exit 0
           fi
           ENDPOINT="https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          echo "Syncing Android full overlays to R2 bucket ${CF_R2_BUCKET}..."
-          aws s3 sync builder/dist/android-full/data/full "s3://${CF_R2_BUCKET}/and/data/full" \
+          echo "Syncing pre-rendered full patch site to R2 bucket ${CF_R2_BUCKET}..."
+          # 1. Upload full .unity3d bundles first (before switching manifests/meta)
+          aws s3 sync proxy/builder/dist/r2-site/and/data/full "s3://${CF_R2_BUCKET}/and/data/full" \
+            --endpoint-url "$ENDPOINT" \
+            --only-show-errors
+          # 2. Upload pre-rewritten manifests & encrypted /meta/and.html
+          aws s3 sync proxy/builder/dist/r2-site/and/manifests "s3://${CF_R2_BUCKET}/and/manifests" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "text/plain; charset=utf-8" \
+            --only-show-errors
+          aws s3 cp proxy/builder/dist/r2-site/and/meta/and.html "s3://${CF_R2_BUCKET}/and/meta/and.html" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "application/octet-stream" \
+            --cache-control "public, max-age=60"
+          # 3. Publish tiny worker-manifest.json last for clean cutover
+          aws s3 cp proxy/builder/dist/r2-site/and/worker-manifest.json "s3://${CF_R2_BUCKET}/and/worker-manifest.json" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "public, max-age=60"
+          # 4. Prune obsolete files from previous versions
+          aws s3 sync proxy/builder/dist/r2-site/and/data/full "s3://${CF_R2_BUCKET}/and/data/full" \
             --endpoint-url "$ENDPOINT" \
             --delete \
             --only-show-errors
-          aws s3 cp builder/dist/android-full/proxy-routes.json "s3://${CF_R2_BUCKET}/and/proxy-routes.json" \
+          aws s3 sync proxy/builder/dist/r2-site/and/manifests "s3://${CF_R2_BUCKET}/and/manifests" \
             --endpoint-url "$ENDPOINT" \
-            --content-type "application/json; charset=utf-8" \
-            --cache-control "public, max-age=60"
-          aws s3 cp builder/dist/android-full/build-report.json "s3://${CF_R2_BUCKET}/and/build-report.json" \
-            --endpoint-url "$ENDPOINT" \
-            --content-type "application/json; charset=utf-8" \
-            --cache-control "public, max-age=60"
+            --delete \
+            --only-show-errors
           echo "R2 sync completed."
 
-      - name: Free CDN download cache before packaging
-        working-directory: builder
-        run: rm -rf .cache/stella-builder
+      - name: Free CDN cache and R2 staging before packaging
+        working-directory: proxy/builder
+        run: rm -rf .cache/stella-builder dist/r2-site
 
       - name: Package GitHub Release artifacts (Diff, Full, routes.db, checksums)
-        working-directory: builder
+        working-directory: proxy/builder
         run: |
           ARGS=(
             package-release
@@ -225,7 +248,7 @@ jobs:
         run: |
           shopt -s nullglob
           ASSETS=()
-          for f in builder/dist/release/*; do
+          for f in proxy/builder/dist/release/*; do
             if [ "$(basename "$f")" != "release-notes.md" ]; then
               ASSETS+=("$f")
             fi
@@ -236,18 +259,18 @@ jobs:
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" \
               --title "$TITLE" \
-              --notes-file builder/dist/release/release-notes.md \
+              --notes-file proxy/builder/dist/release/release-notes.md \
               --latest
           else
             echo "Creating new release $TAG..."
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "$TITLE" \
-              --notes-file builder/dist/release/release-notes.md \
+              --notes-file proxy/builder/dist/release/release-notes.md \
               --latest
           fi
 
       - name: Write release summary
-        run: cat builder/dist/release/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+        run: cat proxy/builder/dist/release/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
   build-and-release-apk:
     name: Build & Release Android APK (Bundled Diff)

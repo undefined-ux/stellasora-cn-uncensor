@@ -2,9 +2,12 @@
 .gradle/
 .kotlin/
 /build/
-/app/build/
-/app/release/
-/captures/
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/app/release/
+/android/captures/
 .externalNativeBuild/
 .cxx/
 *.apk
@@ -19,23 +22,22 @@ local.properties
 .DS_Store
 Thumbs.db
 
-# Generated patch outputs & local analysis dumps (published via GitHub Releases)
+# Generated patch outputs & local analysis dumps (published via GitHub Releases / R2)
 /outputs/
 /dist/
-/app/src/main/assets/proxy/
+/android/app/src/main/assets/proxy/
 
 # Python / uv builder caches & virtual environments
-builder/.venv/
-builder/.pytest_cache/
-builder/.cache/
-builder/out/
-builder/dist/
+proxy/builder/.venv/
+proxy/builder/.pytest_cache/
+proxy/builder/.cache/
+proxy/builder/out/
+proxy/builder/dist/
 **/__pycache__/
 *.pyc
 *.pyo
 
 # Cloudflare Worker build / dev caches
-worker/node_modules/
-worker/.wrangler/
-worker/dist/
-
+proxy/cf-worker/node_modules/
+proxy/cf-worker/.wrangler/
+proxy/cf-worker/dist/

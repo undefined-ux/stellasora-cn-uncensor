@@ -12,6 +12,7 @@ from .db import lookup_route_by_path, read_routes_db
 from .discover import run_discover
 from .pipeline import run_build_pipeline, scan_candidates, verify_output_dir
 from .release_tools import evaluate_update, package_release_artifacts, write_github_outputs
+from .worker_bundle import export_worker_bundle
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -99,6 +100,15 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--candidates-sha256", default=None, help="Candidate fingerprint from check-update.")
     pr.add_argument("--discover-dir", type=Path, default=None, help="Optional discover output directory to attach.")
     pr.add_argument("--skip-verify", action="store_true", help="Skip re-running verify_output_dir before packaging.")
+
+    # export-worker
+    pw = sub.add_parser(
+        "export-worker",
+        help="Export a pre-rendered R2 bundle (full .unity3d + rewritten /meta & manifests) for zero-CPU CF Worker.",
+    )
+    pw.add_argument("--full-dir", type=Path, required=True, help="Verified output directory from `--mode full-pack`.")
+    pw.add_argument("--out-dir", type=Path, required=True, help="Output root directory for R2 sync (`<out>/<plat>/...`).")
+    pw.add_argument("--cache-dir", type=Path, default=Path(".cache/stella-builder"))
 
     return p
 
@@ -223,6 +233,15 @@ def main(argv: list[str] | None = None) -> int:
             candidates_sha256=args.candidates_sha256,
             discover_dir=args.discover_dir,
             verify=not args.skip_verify,
+        )
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "export-worker":
+        result = export_worker_bundle(
+            full_dir=args.full_dir,
+            out_dir=args.out_dir,
+            cache_dir=args.cache_dir,
         )
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0

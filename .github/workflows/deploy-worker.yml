@@ -4,11 +4,11 @@ on:
   push:
     branches: [master, main]
     paths:
-      - "worker/**"
+      - "proxy/cf-worker/**"
       - ".github/workflows/deploy-worker.yml"
   pull_request:
     paths:
-      - "worker/**"
+      - "proxy/cf-worker/**"
       - ".github/workflows/deploy-worker.yml"
   workflow_dispatch:
 
@@ -27,18 +27,18 @@ jobs:
           node-version: "24"
 
       - name: Run Worker unit tests
-        working-directory: worker
+        working-directory: proxy/cf-worker
         run: node --test test/router.test.mjs
 
       - name: Install dependencies & TypeScript check
-        working-directory: worker
+        working-directory: proxy/cf-worker
         run: |
           npm install --no-audit --no-fund
           npm run typecheck
 
       - name: Deploy to Cloudflare Workers (when secrets configured)
         if: github.event_name != 'pull_request'
-        working-directory: worker
+        working-directory: proxy/cf-worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

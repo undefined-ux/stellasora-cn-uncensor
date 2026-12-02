@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
+import os
 from pathlib import Path
 import re
 import threading
@@ -61,6 +62,7 @@ class RegionSnapshot:
     base_manifest: ParsedManifest
     latest_manifest: ParsedManifest
     assets: dict[str, ResolvedAssetState]
+    raw_manifests: dict[str, bytes] = field(default_factory=dict)
 
 
 def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -140,6 +142,56 @@ def decode_cdn_index(encrypted: bytes, key: str) -> dict[str, IndexedFile]:
         if filename and "/" not in filename and version > 0 and FOLDER_HASH_RE.match(folder_hash):
             out[filename] = IndexedFile(filename=filename, folder=f"{version}/{folder_hash}", checksum=checksum)
     return out
+
+
+def _encode_varint(val: int) -> bytes:
+    out = bytearray()
+    v = int(val)
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _encode_len_field(field_num: int, data: bytes) -> bytes:
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(data)) + data
+
+
+def _encode_varint_field(field_num: int, val: int) -> bytes:
+    return _encode_varint((field_num << 3) | 0) + _encode_varint(val)
+
+
+def encode_cdn_index(entries: dict[str, IndexedFile], key: str, iv: bytes | None = None) -> bytes:
+    """Encode a CDN index mapping back to AES-128-CBC + PKCS7 padded protobuf (`/meta/<plat>.html`)."""
+    chunks: list[bytes] = []
+    for filename, item in entries.items():
+        if "/" not in item.folder:
+            continue
+        ver_str, folder_hash = item.folder.split("/", 1)
+        if not ver_str.isdigit() or not FOLDER_HASH_RE.match(folder_hash):
+            continue
+        version = int(ver_str)
+        if version <= 0:
+            continue
+        entry_blob = (
+            _encode_len_field(1, filename.encode("utf-8"))
+            + _encode_len_field(2, item.checksum.lower().encode("utf-8"))
+            + _encode_varint_field(3, version)
+            + _encode_len_field(4, folder_hash.lower().encode("utf-8"))
+        )
+        chunks.append(_encode_len_field(1, entry_blob))
+
+    plaintext = b"".join(chunks)
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(plaintext) + padder.finalize()
+    iv_bytes = iv[:16] if iv is not None else os.urandom(16)
+    cipher = Cipher(algorithms.AES(key.encode("utf-8")), modes.CBC(iv_bytes))
+    encryptor = cipher.encryptor()
+    return iv_bytes + encryptor.update(padded) + encryptor.finalize()
 
 
 class CdnClient:
@@ -252,12 +304,16 @@ class CdnClient:
         if main_mani_name not in index:
             raise IOError(f"CDN index for {region}/{platform} missing {main_mani_name}")
 
-        base_main = parse_manifest(self.fetch_indexed_file(region, platform, index[main_mani_name]))
-        base_add = (
-            parse_manifest(self.fetch_indexed_file(region, platform, index[add_mani_name]))
-            if add_mani_name in index
-            else None
-        )
+        raw_manifests: dict[str, bytes] = {}
+        main_raw = self.fetch_indexed_file(region, platform, index[main_mani_name])
+        raw_manifests[main_mani_name] = main_raw
+        base_main = parse_manifest(main_raw)
+        if add_mani_name in index:
+            add_raw = self.fetch_indexed_file(region, platform, index[add_mani_name])
+            raw_manifests[add_mani_name] = add_raw
+            base_add = parse_manifest(add_raw)
+        else:
+            base_add = None
 
         patch_ver = base_main.bin_diff_patch_ver
         patch_manifests: list[tuple[int, ParsedManifest]] = []
@@ -267,12 +323,14 @@ class CdnClient:
         if existing_patches:
             with ThreadPoolExecutor(max_workers=min(8, len(existing_patches))) as pool:
                 fut_map = {
-                    pool.submit(self.fetch_indexed_file, region, platform, index[name]): v
+                    pool.submit(self.fetch_indexed_file, region, platform, index[name]): (v, name)
                     for v, name in existing_patches
                 }
                 for fut in as_completed(fut_map):
-                    v = fut_map[fut]
-                    patch_manifests.append((v, parse_manifest(fut.result())))
+                    v, name = fut_map[fut]
+                    raw = fut.result()
+                    raw_manifests[name] = raw
+                    patch_manifests.append((v, parse_manifest(raw)))
 
         latest_manifest, assets = resolve_manifest_chain(base_main, patch_manifests, base_add)
         return RegionSnapshot(
@@ -282,6 +340,7 @@ class CdnClient:
             base_manifest=base_main,
             latest_manifest=latest_manifest,
             assets=assets,
+            raw_manifests=raw_manifests,
         )
 
     def fetch_latest_asset(self, snapshot: RegionSnapshot, name: str) -> bytes:
