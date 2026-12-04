@@ -27,10 +27,14 @@
 ## 自动部署配置
 
 - **数据/补丁自动更新（免配置全自动）**：每次 `Update Android Patches & Release` 运行后自动刷新 `worker-and-latest`，Worker 在 `120s` 内自动加载新版本，无需重新部署代码。
-- **Worker 代码自动部署（Cloudflare 原生 Git 构建，推荐）**：
-  1. 新用户直接点击上方 **Deploy to Cloudflare** 按钮即可一键克隆、部署并自动配置 Git 推送自动构建。
-  2. 已有 Worker 实例可在 Cloudflare 控制台 → **Workers & Pages** → `stellasora-cn-uncensor-router` → **Settings → Build → Connect Git**，选择仓库 `undefined-ux/stellasora-cn-uncensor`、分支 `master`、Root directory 填写 `proxy/cf-worker`、Deploy command 保持 `npx wrangler deploy`。
-  3. 亦兼容 GitHub Actions 部署（仅在仓库 Secrets 配置了 `CLOUDFLARE_API_TOKEN` 时生效）。
+- **Worker 代码自动部署（Workers Builds 触发器配置）**：
+  1. 新用户直接点击上方 **Deploy to Cloudflare** 按钮（已通过 `tree/master/proxy/cf-worker` 限定子目录）即可克隆并部署；由于 Cloudflare Deploy URL 不支持通过参数预填构建路径，若部署页按整个仓库导入，请务必在部署配置中手动将 **Root directory** 改为 `proxy/cf-worker`、将 **Build watch paths（监控目录）** 改为 `proxy/cf-worker/*`。
+  2. 已有 Worker 实例在 Cloudflare 控制台 → **Workers & Pages** → `stellasora-cn-uncensor-router` → **Settings → Build → Connect Git** 中配置触发器时，请按以下参数填写：
+     - **Branch**：`master`
+     - **Root directory**：`proxy/cf-worker`
+     - **Build watch paths（`path_includes`）**：`proxy/cf-worker/*`（避免修改 `client/` 或 `README.md` 时误触发构建）
+     - **Deploy command**：`npx wrangler deploy`
+  3. 亦兼容 GitHub Actions 部署（[.github/workflows/deploy-worker.yml](../../.github/workflows/deploy-worker.yml)，在仓库 Secrets 配置 `CLOUDFLARE_API_TOKEN` 与 `CF_ACCOUNT_ID` 后生效；当仓库使用 SHA-256 Git 格式且 Workers Builds 拉取不兼容时推荐使用此方式）。
 
 ## 本地测试
 

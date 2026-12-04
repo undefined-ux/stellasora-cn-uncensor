@@ -31,7 +31,7 @@
 | **Android** | <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/app-latest/stellasora-cn-uncensor-android-diff-release.apk"><img alt="Download Android Full-Diff APK" src="https://img.shields.io/badge/Android%20APK-%E5%AE%8C%E6%95%B4%20Diff%20%E6%AD%A3%E5%BC%8F%E7%89%88-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=1E293B" /></a> | Android 12+ (API 32+)，内置最新 Android Diff 规则库与 `SSPATCH1` 差分，正式签名 |
 | **Windows (安装包)** | <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/app-latest/stellasora-cn-uncensor-windows-diff-x64.msi"><img alt="Download Windows x64 MSI" src="https://img.shields.io/badge/Windows%20x64%20MSI-%E5%AE%8C%E6%95%B4%20Diff%20%E5%AE%89%E8%A3%85%E7%89%88-0078D6?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTAgMGg3LjV2Ny41SDB6bTguNSAwSDE2djcuNUg4LjV6TTAgOC41aDcuNVYxNkgwem04LjUgMEgxNlYxNkg4LjV6Ii8%2BPC9zdmc%2B&labelColor=1E293B" /></a> | Windows x64 安装包（含内置 Windows Diff + 支持外置目录热替换与托盘常驻） |
 | **Windows (便携版)** | <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/app-latest/stellasora-cn-uncensor-windows-diff-x64-portable.zip"><img alt="Download Windows x64 Portable ZIP" src="https://img.shields.io/badge/Windows%20x64%20ZIP-%E5%AE%8C%E6%95%B4%20Diff%20%E4%BE%BF%E6%90%BA%E7%89%88-0284C7?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTAgMGg3LjV2Ny41SDB6bTguNSAwSDE2djcuNUg4LjV6TTAgOC41aDcuNVYxNkgwem04LjUgMEgxNlYxNkg4LjV6Ii8%2BPC9zdmc%2B&labelColor=1E293B" /></a> | 免安装解压即用，同样内置完整 Windows Diff 并支持程序同级 `proxy/win/` 覆盖 |
-| **Cloudflare Worker** | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/undefined-ux/stellasora-cn-uncensor/tree/master/proxy/cf-worker) | 零后台驻留、零信用卡免费托管，自动追踪 `worker-and-latest` 云端更新 |
+| **Cloudflare Worker** | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/undefined-ux/stellasora-cn-uncensor/tree/master/proxy/cf-worker) | 零后台驻留、零信用卡免费托管，自动追踪 `worker-and-latest` 云端更新（若按整库导入请将根目录设为 `proxy/cf-worker`、监控目录设为 `proxy/cf-worker/*`） |
 
 <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/tag/app-latest">
   <img alt="App Latest Release" src="https://img.shields.io/badge/Release-app--latest%20(%E5%90%AB%20SHA256SUMS)-475569?style=flat-square&logo=github" />
@@ -127,13 +127,19 @@ flowchart LR
 
 ### 方案 B：一键部署个人 Cloudflare Worker
 
-1. 点击页首的 **Deploy to Cloudflare** 按钮，将 `proxy/cf-worker/` 部署到你的个人 Cloudflare 账号（默认已关联 Git 自动构建，无需配置 R2 或绑定信用卡）。
+1. 点击页首的 **Deploy to Cloudflare** 按钮（指向 `tree/master/proxy/cf-worker` 子目录），将 `proxy/cf-worker/` 部署到你的个人 Cloudflare 账号（无需配置 R2 或绑定信用卡）。
+   > **重要**：Cloudflare 的 Deploy URL 不支持通过参数预填构建目录与监控路径。如果在部署配置页中未自动隔离为子目录（或手动通过 **Workers Builds → Connect Git** 关联整个仓库），请务必确认并手动设置：
+   > - **Root directory（根目录）**：`proxy/cf-worker`
+   > - **Build watch paths（监控目录 / `path_includes`）**：`proxy/cf-worker/*`（避免改动客户端或文档时误触发构建）
+   > - **Deploy command**：`npx wrangler deploy`
+   >
+   > （若关联 SHA-256 Git 仓库遇到 clone 兼容问题，可改用 [.github/workflows/deploy-worker.yml](.github/workflows/deploy-worker.yml) 部署。）
 2. 部署完成后访问 `https://<你的Worker域名>/health` 或 `/_router/status` 确认已加载最新 `worker-and-latest` 版本。
-3. 将游戏配置中的 `LocalResServerUrl` 设为你的 Worker 域名（或直接在 Android App 中填入该地址并一键写入）：
+3. 将游戏配置中的 `LocalResServerUrl` 设为你的 Worker 域名（或直接在客户端中填入该地址并一键写入）：
    ```json
    {"LocalResServerUrl":"https://<你的Worker域名>"}
    ```
-   > 提示：请为自己单独部署，避免多人共用触发免费版 `100,000 次/天` 上限。详细部署、自定义域名与可选 R2 配置见 [proxy/cf-worker/README.md](proxy/cf-worker/README.md)。
+   > 提示：请为自己单独部署，避免多人共用触发免费版 `100,000 次/天` 上限。详细部署、触发器配置与可选 R2 说明见 [proxy/cf-worker/README.md](proxy/cf-worker/README.md)。
 
 ---
 
