@@ -81,7 +81,9 @@ class FileBackedProxyRouteStoreTest {
             val workDir = File(root, "work")
             val emptyUserDir = File(root, "empty-user-dir")
 
-            URLClassLoader(arrayOf(bundledRoot.toURI().toURL()), javaClass.classLoader).use { cl ->
+            // Use parent = null so real bundled `src/main/resources/proxy/win/routes.db` injected during CI
+            // builds never shadows the isolated test fixture via parent-first classloader delegation.
+            URLClassLoader(arrayOf(bundledRoot.toURI().toURL()), null).use { cl ->
                 // 1. Custom external directory wins over bundled classpath
                 val extStore = FileBackedProxyRouteStore.loadDualSource(
                     platform = CdnPlatform.WINDOWS,
@@ -98,7 +100,7 @@ class FileBackedProxyRouteStoreTest {
                 assertEquals(RouteAction.DELTA, extEntry.action)
                 assertEquals("external-md5", extEntry.targetMd5)
                 assertEquals(1, extEntry.baseChain.size)
-                assertArrayEquals(externalDelta, extStore.openDeltaPatch(extEntry)!!.readBytes())
+                assertArrayEquals(externalDelta, extStore.openDeltaPatch(extEntry)!!.use { it.readBytes() })
 
                 // 2. When external dirs are absent, seamlessly falls back to bundled classpath resources
                 val bundledStore = FileBackedProxyRouteStore.loadDualSource(
@@ -114,7 +116,7 @@ class FileBackedProxyRouteStoreTest {
                 assertEquals(PatchSourceKind.BUNDLED, bundledStore!!.sourceKind)
                 val bundledEntry = bundledStore.routesByFilename["icon-0.unity3d"]!!
                 assertEquals("bundled-md5", bundledEntry.targetMd5)
-                assertArrayEquals(bundledDelta, bundledStore.openDeltaPatch(bundledEntry)!!.readBytes())
+                assertArrayEquals(bundledDelta, bundledStore.openDeltaPatch(bundledEntry)!!.use { it.readBytes() })
 
                 // 3. Mismatched platform DB (e.g. Android DB in Windows slot) is safely rejected
                 val wrongPlatDir = File(root, "wrong-platform")

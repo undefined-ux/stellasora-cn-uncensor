@@ -14,8 +14,17 @@ val appVersionName = providers.environmentVariable("APP_VERSION_NAME")
     ?.takeIf { it.isNotBlank() }
     ?: "1.0.0"
 
-// jpackage requires a strictly numeric 1-3 segment version (e.g. 1.0.0)
-val packageNumericVersion = Regex("""\d+(?:\.\d+){0,2}""").find(appVersionName)?.value ?: "1.0.0"
+// Compose Desktop MSI/EXE packaging requires strictly 3 numeric segments: MAJOR.MINOR.PATCH (MAJOR >= 1)
+val rawVersionSegments = Regex("""^\d+(?:\.\d+){0,2}""")
+    .find(appVersionName)
+    ?.value
+    ?.split(".")
+    .orEmpty()
+val packageNumericVersion = listOf(
+    rawVersionSegments.getOrElse(0) { "1" }.toIntOrNull()?.coerceAtLeast(1)?.toString() ?: "1",
+    rawVersionSegments.getOrElse(1) { "0" }.toIntOrNull()?.coerceIn(0, 255)?.toString() ?: "0",
+    rawVersionSegments.getOrElse(2) { "0" }.toIntOrNull()?.coerceIn(0, 65535)?.toString() ?: "0",
+).joinToString(".")
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -41,6 +50,15 @@ dependencies {
     implementation(libs.sqlite.jdbc)
     testImplementation(libs.junit)
     testImplementation(libs.okhttp.mockwebserver)
+}
+
+tasks.withType<Test>().configureEach {
+    testLogging {
+        events("failed")
+        showExceptions = true
+        showCauses = true
+        showStackTraces = true
+    }
 }
 
 compose.desktop {
