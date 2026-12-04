@@ -1,10 +1,46 @@
 # Stella Sora CN Uncensor
 
-面向《星塔旅人》（Stella Sora）国服的**非侵入式自动化反和谐资源路由方案**，提供完整的 **Android 本地反向代理客户端**、**Cloudflare Worker 零 CPU 耗时云端反代路由器** 与 **自动化差异检测/补丁构建与发布流水线**。
+面向《星塔旅人》（Stella Sora）国服的**非侵入式自动化反和谐资源路由方案**，提供完整的 **Android / Windows 本地反向代理客户端**、**Cloudflare Worker 零 CPU 耗时云端反代路由器** 与 **自动化差异检测/补丁构建与发布流水线**。
 
 通过游戏原生的配置机制（`LocalResServerUrl`）接管资源 CDN 请求，**无需修改游戏 APK、无需替换或解包本地安装文件**，即可实现国服资源的透明反和谐与自动追更。
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/undefined-ux/stellasora-cn-uncensor/tree/master/proxy/cf-worker)
+---
+
+### 当前支持版本（自动实时同步）
+
+<div align="center">
+
+<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/latest">
+  <img alt="Supported Game Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Flatest%2Fdownload%2Frelease-meta.json&query=%24.cn.game_ver&prefix=v&label=%E6%B8%B8%E6%88%8F%E7%89%88%E6%9C%AC%20%7C%20Game&style=for-the-badge&color=5865F2&labelColor=1E293B" />
+</a>
+<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/latest">
+  <img alt="CN Latest Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Flatest%2Fdownload%2Frelease-meta.json&query=%24.cn.latest_res_ver&label=%E5%9B%BD%E6%9C%8D%E8%B5%84%E6%BA%90%20%7C%20CN%20Res&style=for-the-badge&color=16A34A&labelColor=1E293B" />
+</a>
+<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/latest">
+  <img alt="INTL Reference Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Flatest%2Fdownload%2Frelease-meta.json&query=%24.foreign.latest_res_ver&label=%E5%9B%BD%E9%99%85%E6%9C%8D%E5%9F%BA%E5%87%86%20%7C%20INTL%20Res&style=for-the-badge&color=0EA5E9&labelColor=1E293B" />
+</a>
+
+</div>
+
+### 完整内置 Diff 客户端下载 & 云端一键部署
+
+<div align="center">
+
+| 平台 / 方式 | 完整内置 Diff 版一键下载 / 部署 | 说明 |
+| :---: | :---: | :--- |
+| **Android** | <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/app-latest/stellasora-cn-uncensor-android-diff-release.apk"><img alt="Download Android Full-Diff APK" src="https://img.shields.io/badge/Android%20APK-%E5%AE%8C%E6%95%B4%20Diff%20%E6%AD%A3%E5%BC%8F%E7%89%88-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=1E293B" /></a> | Android 12+ (API 32+)，内置最新 Android Diff 规则库与 `SSPATCH1` 差分，正式签名 |
+| **Windows (安装包)** | <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/app-latest/stellasora-cn-uncensor-windows-diff-x64.msi"><img alt="Download Windows x64 MSI" src="https://img.shields.io/badge/Windows%20x64%20MSI-%E5%AE%8C%E6%95%B4%20Diff%20%E5%AE%89%E8%A3%85%E7%89%88-0078D6?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTAgMGg3LjV2Ny41SDB6bTguNSAwSDE2djcuNUg4LjV6TTAgOC41aDcuNVYxNkgwem04LjUgMEgxNlYxNkg4LjV6Ii8%2BPC9zdmc%2B&labelColor=1E293B" /></a> | Windows x64 安装包（含内置 Windows Diff + 支持外置目录热替换与托盘常驻） |
+| **Windows (便携版)** | <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/app-latest/stellasora-cn-uncensor-windows-diff-x64-portable.zip"><img alt="Download Windows x64 Portable ZIP" src="https://img.shields.io/badge/Windows%20x64%20ZIP-%E5%AE%8C%E6%95%B4%20Diff%20%E4%BE%BF%E6%90%BA%E7%89%88-0284C7?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTAgMGg3LjV2Ny41SDB6bTguNSAwSDE2djcuNUg4LjV6TTAgOC41aDcuNVYxNkgwem04LjUgMEgxNlYxNkg4LjV6Ii8%2BPC9zdmc%2B&labelColor=1E293B" /></a> | 免安装解压即用，同样内置完整 Windows Diff 并支持程序同级 `proxy/win/` 覆盖 |
+| **Cloudflare Worker** | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/undefined-ux/stellasora-cn-uncensor/tree/master/proxy/cf-worker) | 零后台驻留、零信用卡免费托管，自动追踪 `worker-and-latest` 云端更新 |
+
+<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/tag/app-latest">
+  <img alt="App Latest Release" src="https://img.shields.io/badge/Release-app--latest%20(%E5%90%AB%20SHA256SUMS)-475569?style=flat-square&logo=github" />
+</a>
+<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases">
+  <img alt="All GitHub Releases" src="https://img.shields.io/badge/GitHub%20Releases-%E5%85%A8%E9%83%A8%E5%8E%86%E5%8F%B2%E7%89%88%E6%9C%AC%E4%B8%8E%E8%A1%A5%E4%B8%81%E5%8C%85-334155?style=flat-square&logo=github" />
+</a>
+
+</div>
 
 > [!NOTE]
 > 工具为在 OpenAI 和 Google 星塔许愿出的神器，对边缘情况考虑可能不足。
@@ -103,22 +139,21 @@ flowchart LR
 
 ## 核心功能详解
 
-### 1. Android 本地反向代理客户端（`android/`）
+### 1. 跨端本地反向代理客户端（`client/` — Android + Windows）
 
-基于 **Kotlin + Jetpack Compose + Miuix UI** 构建的独立 Android 工程（`minSdk = 32`）：
+基于 **Kotlin Multiplatform (KMP) + Compose Multiplatform + Miuix KMP UI** 构建的多模块客户端工程（`:shared` + `:androidApp` + `:desktopApp`）：
 
-- **高性能本地 HTTP 反向代理（`ReverseProxyServer`）**：
-  - 默认监听 `127.0.0.1:5123`，完整支持 `GET` / `HEAD`、`Range` / `206 Partial Content` 断点续传与自定义监听配置。
-  - 内置小文件 CDN 缓存（`SmallCdnCache`），降低清单与元数据重复拉取开销。
-- **动态资源路由与流式差分引擎（`AndroidResourceRouter` + `DeltaPatcher`）**：
-  - 实时加解密国服 `/meta/and.html`（AES-128-CBC + Protobuf）并动态改写 `ss_and.mani` / `ss_and_add.mani` / `p_*_m.*` 清单校验信息。
-  - 读取内置 `routes.db` 路由表：未修改资源直透国服 CDN；`action=alias` 资源直接路由至国际服 CDN（零本地落盘）；`action=local` 资源通过内嵌紧凑型 `SSPATCH1`（zlib COPY/INSERT）与纯 JVM 流式 `BSDIFF40` 补丁引擎按需实时合成并校验 MD5。
-- **免 Root 多通道游戏配置管理（`GameClientConfigManager` + `ShizukuConfigBridge`）**：
-  - 无损合并写入/移除游戏配置中的 `LocalResServerUrl` 字段，保留其余所有 JSON 键值。
-  - 自动按需支持 **Root**、**Shizuku（Binder/AIDL 用户服务，适配 Android 14+ 沙盒限制）**、**SAF 系统目录授权**、**直接文件 I/O** 及 **一键复制 JSON**，且支持填入任意本地或云端 Worker URL。
-- **后台保活与可观测性（`ProxyForegroundService` + `BootReceiver`）**：
-  - 前台常驻通知栏服务 + 运行时长/请求统计面板（支持一键重置）+ 实时请求日志查看器（支持筛选与自动滚动）。
-  - 内置忽略电池优化引导、通知权限申请、**CPU 与 Wi-Fi 唤醒锁（WakeLock）** 及**开机自动启动反代**开关。
+- **共享高性能本地 HTTP 反向代理与差分引擎（`:shared`）**：
+  - 默认监听 `127.0.0.1:5123`，完整支持 `GET` / `HEAD`、`Range` / `206 Partial Content` 断点续传与小文件 CDN 缓存（`SmallCdnCache`）。
+  - **原生双平台路由（`CdnIndex` + `ResourceRouter` + `DeltaPatcher`）**：同时支持 Android（`/meta/and.html`、`ss_and.mani`）与 Windows（`/meta/win.html`、`ss_win.mani`）协议；按需实时合成 `SSPATCH1` / `BSDIFF40` 差分并严格校验 MD5。
+  - 共享 Miuix 界面组件（`ProxyApp`），Android 与 Windows 保持一致的交互体验。
+- **Android 端（`:androidApp`，`minSdk = 32`）**：
+  - 免 Root 多通道配置管理（Root / Shizuku AIDL / SAF 系统目录授权 / 直接文件 I/O / 一键复制 JSON）。
+  - 前台常驻通知保活、CPU/Wi-Fi WakeLock、开机自启与忽略电池优化引导。
+- **Windows 桌面端（`:desktopApp`，Compose Desktop JVM）**：
+  - 直接选择/探测 PC 客户端安装目录并无损读写 `client_config.ini`，无需 Root/Shizuku。
+  - **补丁资源双源优先加载**：优先读取外置指定目录 → 程序同级 `proxy/win` → `%LOCALAPPDATA%\StellaSoraCNUncensor\patches\win` → 程序内置差分；全部缺失时自动回退在线动态路由。
+  - 内置系统托盘后台驻留、启动自动开启反代及 Windows 开机自启开关。
 
 ### 2. Cloudflare Worker 零 CPU 云端路由器（`proxy/cf-worker/`）
 
@@ -163,26 +198,30 @@ flowchart LR
 
 | 工作流 | 触发方式 | 职责 |
 | :--- | :--- | :--- |
-| [update-android-patches.yml](.github/workflows/update-android-patches.yml) | 每 6 小时定时巡检 + 手动触发 | 自动检测国服/国际服 Android CDN 更新 → 构建并校验 Diff 与 Full 包 → 刷新 `worker-and-latest` 滚动源（可选同步 R2）→ 发布 `patch-and-*` Release → 自动联动构建新版 APK |
-| [build-android-apk.yml](.github/workflows/build-android-apk.yml) | 推送 `app-v*` 标签 / 被补丁流联动 / 手动触发 | 拉取最新 Android Diff 资产打入 APK → 运行单元测试、`assembleDebug` 与 `assembleRelease`（使用 `ANDROID_APK_RELEASE_CERT_*` 正式签名）→ 同发 `-release.apk` 与 `-debug.apk` 及 `SHA256SUMS.txt` |
+| [update-android-patches.yml](.github/workflows/update-android-patches.yml) | 每 6 小时定时巡检 + 手动触发 | 自动检测国服/国际服 CDN 更新 → 构建并校验 Diff 与 Full 包 → 刷新 `worker-and-latest` 滚动源（可选同步 R2）→ 发布 `patch-and-*` Release → 自动联动构建新版 Android & Windows 客户端 |
+| [build-android-apk.yml](.github/workflows/build-android-apk.yml) | 推送 `app-v*` 标签 / 被补丁流联动 / 手动触发 | 拉取最新 Android Diff 资产打入 APK → 运行单元测试、`assembleDebug` 与 `assembleRelease`（正式签名）→ 发布 `app-v*` 并刷新滚动 `app-latest` 直链 |
+| [build-windows-client.yml](.github/workflows/build-windows-client.yml) | 推送 `app-v*` 标签 / 被补丁流联动 / 手动触发 | 拉取或现场构建最新 Windows Diff 资产打入客户端 → 运行单元测试并构建 `.msi` 与便携 `.zip` → 发布 `app-v*` 并刷新滚动 `app-latest` 直链 |
 | [deploy-worker.yml](.github/workflows/deploy-worker.yml) | 修改 `proxy/cf-worker/**` 推送 / PR | 运行 Worker 单元测试与 TypeScript 类型检查；配置了 `CLOUDFLARE_API_TOKEN` 时自动部署（默认亦可由 Cloudflare 原生 Git Builds 接管） |
 | [builder-ci.yml](.github/workflows/builder-ci.yml) | 修改 `proxy/builder/**` 推送 / PR | 运行 `stella-builder` 全量 `pytest` 单元测试 |
 | [secret-scan.yml](.github/workflows/secret-scan.yml) | 全部 Push / PR / 手动触发 | 双重门禁：拦截 `.env` / `.dev.vars` / `*.keystore` 等敏感文件 + 校验和验证版 **Gitleaks v8.30.1** 扫描工作树与提交区间，防止鉴权密钥泄露 |
 
 ### Release 标签体系
 
-- **`patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>`**：资源补丁正式发布（含 Android Diff zip、Full Pack zip、独立 `routes-android-diff.db` / `routes-android-full.db`、`release-meta.json` 与 `SHA256SUMS.txt`）。
-- **`app-v<APP_VER>-cn<CN_RES_VER>`**（或 `app-v<APP_VER>`）：Android 客户端 APK 独立发布（内置对应版本 Diff 资产，同时提供正式签名 `-release.apk` 与 `-debug.apk`）。
+- **`patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>`**（Latest 正式标签）：资源补丁正式发布（含 Android Diff zip、Full Pack zip、独立 `routes-android-diff.db` / `routes-android-full.db`、`release-meta.json` 与 `SHA256SUMS.txt`，驱动 README 版本状态 Widget）。
+- **`app-v<APP_VER>-cn<CN_RES_VER>`**（或 `app-v<APP_VER>`）：客户端版本快照发布（含对应版本 Android APK 与 Windows `.msi` / 便携 `.zip`）。
+- **`app-latest`**（Prerelease 滚动标签）：固定文件名的最新完整内置 Diff 客户端直链源（`stellasora-cn-uncensor-android-diff-release.apk`、`stellasora-cn-uncensor-windows-diff-x64.msi`、`stellasora-cn-uncensor-windows-diff-x64-portable.zip`），供 README 下载 Widget 永久直达最新版本。
 - **`worker-and-latest`**（Prerelease 滚动标签）：专供 Cloudflare Worker 读取的零 CPU 预生成完整补丁源。
 
 ---
 
-## 仓库结构（Android App 与 Proxy 彻底隔离）
+## 仓库结构（KMP 客户端与 Proxy 彻底隔离）
 
 ```text
 .
-├── android/                            # Android 本地反代客户端（独立完整 Gradle 工程）
-│   ├── app/
+├── client/                             # KMP 跨端本地反代客户端（独立完整 Gradle 工程）
+│   ├── shared/                         # 共享代理引擎 (and/win) + Compose Multiplatform Miuix UI
+│   ├── androidApp/                     # Android 客户端入口、前台保活与 Shizuku/SAF/Root 配置写入
+│   ├── desktopApp/                     # Windows 桌面客户端入口、系统托盘、双源规则库与配置写入
 │   ├── gradle/
 │   ├── build.gradle.kts
 │   ├── settings.gradle.kts
@@ -199,6 +238,7 @@ flowchart LR
 └── .github/workflows/
     ├── update-android-patches.yml      # 定时检查 CDN 更新 -> patch-and-* -> worker-and-latest -> 联动 APK
     ├── build-android-apk.yml           # Android APK 独立构建与 app-* Release 发布
+    ├── build-windows-client.yml        # Windows 桌面客户端便携包与 MSI 安装包构建与发布
     ├── deploy-worker.yml               # Cloudflare Worker 单元测试、类型检查与可选自动部署
     ├── builder-ci.yml                  # proxy/builder 单元测试 CI
     └── secret-scan.yml                 # Gitleaks 密钥泄露与敏感文件门禁 CI
@@ -251,14 +291,23 @@ npm test
 
 部署、限流参数与可选 R2 配置说明参见 [proxy/cf-worker/README.md](proxy/cf-worker/README.md)。
 
-### 3. 构建 Android 客户端（`android/`）
+### 3. 构建多端客户端（`client/` — Android + Windows）
 
-1. 下载最新 `stellasora-android-diff-*.zip`（或本地构建 `out/android-diff`），将 `routes.db` 与 `deltas/` 解压至 `android/app/src/main/assets/proxy/`。
-2. 在 `android/` 目录下执行测试与构建（需要 JDK 25）：
+1. **Android 端**：下载最新 `stellasora-android-diff-*.zip`（或本地构建 `out/android-diff`），将 `routes.db` 与 `deltas/` 解压至 `client/androidApp/src/main/assets/proxy/`。
+2. **Windows 端（可选内置）**：如需内置 Windows 差分包，将 `win` 平台的 `routes.db` 与 `deltas/` 解压至 `client/desktopApp/src/main/resources/proxy/win/`（不内置时仍支持运行时外置目录覆盖与动态路由）。
+3. 在 `client/` 目录下执行测试与构建（需要 JDK 25）：
 
 ```bash
-cd android
-./gradlew testDebugUnitTest assembleDebug assembleRelease
+cd client
+# 运行共享核心、Android 与 Desktop 全部单元测试
+./gradlew :shared:desktopTest :androidApp:testDebugUnitTest :desktopApp:test
+
+# 构建 Android APK
+./gradlew :androidApp:assembleDebug :androidApp:assembleRelease
+
+# 运行或打包桌面客户端（在 Windows 上运行可生成便携包与 MSI 安装包）
+./gradlew :desktopApp:run
+./gradlew :desktopApp:createDistributable :desktopApp:packageMsi
 ```
 
 > 正式签名通过环境变量 `ANDROID_APK_RELEASE_CERT_PATH`、`ANDROID_APK_RELEASE_CERT_ALIAS`、`ANDROID_APK_RELEASE_CERT_PASSWORD` 传入（CI 中读取仓库 Secrets `ANDROID_APK_RELEASE_CERT_BASE64`、`ANDROID_APK_RELEASE_CERT_ALIAS`、`ANDROID_APK_RELEASE_CERT_PASSWORD`；本地未配置时 `assembleRelease` 产出未签名 APK）。

@@ -33,7 +33,7 @@ paths = [
 description = "Ignore public game client CDN index AES-128 keys (non-auth game constants)"
 paths = [
   '''proxy/builder/src/stella_builder/cdn\.py$''',
-  '''android/app/src/main/java/.*/AndroidCdnIndex\.kt$''',
+  '''client/shared/src/jvmCommonMain/kotlin/.*/CdnIndex\.kt$''',
 ]
 regexes = [
   '''Xf&FRcsYm48cJ2A@''',
@@ -43,7 +43,7 @@ regexes = [
 [[allowlists]]
 description = "Ignore unit test mock payloads and dummy fixtures"
 paths = [
-  '''android/app/src/test/.*Test\.kt$''',
+  '''client/.*/src/.*Test\.kt$''',
   '''proxy/builder/tests/test_.*\.py$''',
   '''proxy/cf-worker/test/.*\.test\.mjs$''',
 ]

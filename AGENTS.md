@@ -6,9 +6,11 @@ Instructions for AI coding agents working in `stellasora-cn-uncensor`.
 
 This repository has **three strictly isolated subprojects** plus CI workflows and security gates. Keep dependencies, configs, and build outputs strictly within their respective directories:
 
-1. **`android/`** — Standalone Android Gradle project (Kotlin, Jetpack Compose + Miuix UI, `minSdk = 32`, `compileSdk = 37`, JDK 25).
-   - Local HTTP reverse proxy (`127.0.0.1:5123`), AES-128-CBC + Protobuf `/meta/and.html` & `.mani` rewriter, streaming `BSDIFF40` + `SSPATCH1` delta patcher (`DeltaPatcher.kt`), multi-channel `client_config.ini` writer (Root / Shizuku AIDL / SAF / Direct I/O), and foreground keep-alive service.
-   - Do **not** couple Android Gradle scripts to `proxy/` source files. Bundled diff assets (`routes.db` + `deltas/`) are injected at build/CI time under `android/app/src/main/assets/proxy/` (gitignored).
+1. **`client/`** — Standalone Kotlin Multiplatform (KMP) + Compose Multiplatform Gradle project (`:shared`, `:androidApp`, `:desktopApp`, Miuix KMP UI, JDK 25).
+   - **`:shared`**: Shared KMP library (`androidLibrary` `minSdk = 32`, `compileSdk = 37` + `jvm("desktop")`) containing the local HTTP reverse proxy (`127.0.0.1:5123`), multi-platform (`and` / `win`) AES-128-CBC + Protobuf `/meta/{and,win}.html` & `.mani` rewriter (`CdnIndex.kt`, `ResourceRouter.kt`), streaming `BSDIFF40` + `SSPATCH1` delta patcher (`DeltaPatcher.kt`), lossless `client_config.ini` JSON helper (`GameClientConfigJson.kt`), and shared Miuix KMP UI (`ProxyApp.kt`).
+   - **`:androidApp`**: Android application shell (`com.android.application`), multi-channel `client_config.ini` writer (Root / Shizuku AIDL / SAF / Direct I/O), `AssetBackedProxyRouteStore`, and foreground keep-alive service.
+   - **`:desktopApp`**: Windows / Desktop JVM application (`Compose Desktop` + system tray + `sqlite-jdbc`), dual-source `FileBackedProxyRouteStore` (external directory priority → bundled resources → dynamic fallback), direct `WindowsGameConfigManager`, and `.msi` / portable packaging.
+   - Do **not** couple client Gradle scripts to `proxy/` source files. Bundled diff assets (`routes.db` + `deltas/`) are injected at build/CI time under `client/androidApp/src/main/assets/proxy/` and `client/desktopApp/src/main/resources/proxy/win/` (both gitignored).
 2. **`proxy/builder/`** — Python 3.11+ (`uv`) build, verification, and discovery CLI (`stella-builder`).
    - Handles CDN index/manifest parsing, `BSDIFF40` patch chain reconstruction, in-place texture patching, Live2D `/noncen/` → `/cen/` rewriting, Unity AssetBundle IEEE CRC32 recomputation, `SSPATCH1` delta packaging, 4-stage unknown-asset discovery (`discover`), GitHub Release packaging (`package-release`), and zero-CPU Worker static site export (`export-worker`).
 3. **`proxy/cf-worker/`** — TypeScript Cloudflare Worker router (`wrangler` v4, Node.js 24 built-in test runner).
@@ -25,8 +27,9 @@ This repository has **three strictly isolated subprojects** plus CI workflows an
   - Preserve multi-layer rate limiters (`[[ratelimits]]`: `period` must be `10` or `60`) and isolate circuit breakers (`WINDOW_MAX_ORIGIN_BYTES`, `MAX_CONCURRENT_ORIGIN_FETCHES`, `EMERGENCY_BYPASS`).
   - Do not hardcode personal `*.workers.dev` URLs anywhere in the repo.
 - **Release Tag Separation**:
-  - Patch releases use `patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>`.
-  - Android APK releases use `app-v<APP_VER>-cn<CN_RES_VER>` (or `app-v<APP_VER>`).
+  - Patch releases use `patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>` (`--latest`, provides `release-meta.json` for README dynamic version widgets).
+  - Versioned client releases use `app-v<APP_VER>-cn<CN_RES_VER>` (or `app-v<APP_VER>`).
+  - Rolling full-diff client downloads use `app-latest` (`--prerelease --latest=false`, stable asset names for README Android/Windows download widgets).
   - Rolling CF Worker pre-rendered origin uses `worker-and-latest` (`--prerelease --latest=false` so it never hijacks the Latest release badge).
 - **Android Build & Signing**:
   - Release signing credentials come exclusively from environment variables (`ANDROID_APK_RELEASE_CERT_PATH`, `ANDROID_APK_RELEASE_CERT_ALIAS`, `ANDROID_APK_RELEASE_CERT_PASSWORD`; CI decodes `ANDROID_APK_RELEASE_CERT_BASE64` into the path). Never commit keystores or literal passwords.
@@ -40,18 +43,19 @@ This repository has **three strictly isolated subprojects** plus CI workflows an
   - Secret/binary files: `.env`, `.env.*` (except `.env.example`), `.dev.vars`, `*.keystore`, `*.jks`, `*.p12`, `*.pfx`, `*.pem`, `*.key`.
   - Game copyrighted binary assets (`.unity3d`, `routes.db`, `deltas/`, `outputs/`, `dist/`).
 - **Shared rules**: `.gitleaks.toml` (shared by local hooks and `.github/workflows/secret-scan.yml`) + `scripts/secret-scan.py`.
-- **Known non-secret constants**: The public game client CDN index AES-128 keys in `proxy/builder/src/stella_builder/cdn.py` and `android/.../AndroidCdnIndex.kt` are explicitly allowlisted in `.gitleaks.toml` and `scripts/secret-scan.py`. Do not broaden allowlists globally.
+- **Known non-secret constants**: The public game client CDN index AES-128 keys in `proxy/builder/src/stella_builder/cdn.py` and `client/shared/src/jvmCommonMain/kotlin/.../CdnIndex.kt` are explicitly allowlisted in `.gitleaks.toml` and `scripts/secret-scan.py`. Do not broaden allowlists globally.
 - **Local hook**: `.githooks/pre-commit` is enabled via `git config core.hooksPath .githooks`. Never bypass it with `--no-verify`.
 
 ## Build, Test & Verification Commands
 
 Run the relevant suite(s) after editing any module:
 
-### Android (`android/`)
+### KMP Client — Android & Windows Desktop (`client/`)
 ```bash
-cd android
-./gradlew testDebugUnitTest
-./gradlew assembleRelease
+cd client
+./gradlew :shared:desktopTest :androidApp:testDebugUnitTest :desktopApp:test
+./gradlew :androidApp:assembleRelease
+./gradlew :desktopApp:createDistributable
 ```
 
 ### Python Builder (`proxy/builder/`)

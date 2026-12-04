@@ -77,8 +77,8 @@ jobs:
           java-version: "25"
           cache: gradle
           cache-dependency-path: |
-            android/**/*.gradle*
-            android/gradle/libs.versions.toml
+            client/**/*.gradle*
+            client/gradle/libs.versions.toml
 
       - name: Resolve APK tag & bundled patch release
         id: meta
@@ -129,7 +129,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PATCH_TAG: ${{ steps.meta.outputs.patch_tag }}
         run: |
-          mkdir -p /tmp/patch-download android/app/src/main/assets/proxy
+          mkdir -p /tmp/patch-download client/androidApp/src/main/assets/proxy
           gh release download "$PATCH_TAG" \
             --pattern "stellasora-android-diff-*.zip" \
             --dir /tmp/patch-download
@@ -138,9 +138,9 @@ jobs:
             echo "Error: stellasora-android-diff-*.zip not found in release $PATCH_TAG" >&2
             exit 1
           fi
-          unzip -o "$DIFF_ZIP" "routes.db" "deltas/*" -d android/app/src/main/assets/proxy
-          ls -lh android/app/src/main/assets/proxy
-          echo "Bundled $(find android/app/src/main/assets/proxy/deltas -type f 2>/dev/null | wc -l) delta files."
+          unzip -o "$DIFF_ZIP" "routes.db" "deltas/*" -d client/androidApp/src/main/assets/proxy
+          ls -lh client/androidApp/src/main/assets/proxy
+          echo "Bundled $(find client/androidApp/src/main/assets/proxy/deltas -type f 2>/dev/null | wc -l) delta files."
 
       - name: Accept Android SDK licenses
         run: |
@@ -163,8 +163,8 @@ jobs:
           chmod 600 /tmp/release.keystore
           echo "keystore_path=/tmp/release.keystore" >> "$GITHUB_OUTPUT"
 
-      - name: Run Android unit tests, assembleDebug & assembleRelease
-        working-directory: android
+      - name: Run shared & Android unit tests, assembleDebug & assembleRelease
+        working-directory: client
         env:
           APP_VERSION_NAME: ${{ steps.meta.outputs.app_version_name }}
           APP_VERSION_CODE: ${{ steps.meta.outputs.app_version_code }}
@@ -173,7 +173,7 @@ jobs:
           ANDROID_APK_RELEASE_CERT_PASSWORD: ${{ secrets.ANDROID_APK_RELEASE_CERT_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon --stacktrace
+          ./gradlew :shared:desktopTest :androidApp:testDebugUnitTest :androidApp:assembleDebug :androidApp:assembleRelease --no-daemon --stacktrace
 
       - name: Package APK release assets & notes
         env:
@@ -183,14 +183,14 @@ jobs:
           PATCH_TAG: ${{ steps.meta.outputs.patch_tag }}
         run: |
           mkdir -p dist-apk
-          RELEASE_APK_SRC=$(find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)
+          RELEASE_APK_SRC=$(find client/androidApp/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)
           if [ -z "$RELEASE_APK_SRC" ]; then
-            echo "Error: No signed release APK found under android/app/build/outputs/apk/release" >&2
+            echo "Error: No signed release APK found under client/androidApp/build/outputs/apk/release" >&2
             exit 1
           fi
-          DEBUG_APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
+          DEBUG_APK_SRC=$(find client/androidApp/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
           if [ -z "$DEBUG_APK_SRC" ]; then
-            echo "Error: No debug APK found under android/app/build/outputs/apk/debug" >&2
+            echo "Error: No debug APK found under client/androidApp/build/outputs/apk/debug" >&2
             exit 1
           fi
 
@@ -232,6 +232,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.release_tag }}
+          BUNDLE_DIFF: ${{ steps.meta.outputs.bundle_diff }}
         run: |
           ASSETS=()
           for f in dist-apk/*; do
@@ -244,13 +245,34 @@ jobs:
             echo "Release $TAG already exists; updating assets and notes..."
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" \
-              --title "Android App ${TAG}" \
+              --title "App ${TAG}" \
               --notes-file dist-apk/release-notes.md
           else
             echo "Creating new APK release $TAG..."
             gh release create "$TAG" "${ASSETS[@]}" \
-              --title "Android App ${TAG}" \
+              --title "App ${TAG}" \
               --notes-file dist-apk/release-notes.md
+          fi
+
+          # Refresh rolling `app-latest` stable direct-download assets (never hijacks Latest badge)
+          if [ "${BUNDLE_DIFF}" = "true" ]; then
+            mkdir -p dist-apk-latest
+            cp "dist-apk/stellasora-cn-uncensor-${TAG}-release.apk" "dist-apk-latest/stellasora-cn-uncensor-android-diff-release.apk"
+            cp "dist-apk/stellasora-cn-uncensor-${TAG}-debug.apk" "dist-apk-latest/stellasora-cn-uncensor-android-diff-debug.apk"
+            (cd dist-apk-latest && sha256sum stellasora-cn-uncensor-android-diff-release.apk stellasora-cn-uncensor-android-diff-debug.apk > SHA256SUMS-android.txt)
+
+            if ! gh release view app-latest >/dev/null 2>&1; then
+              gh release create app-latest \
+                --prerelease \
+                --latest=false \
+                --title "Latest Full-Diff Clients (Rolling)" \
+                --notes "Rolling direct-download release for the latest full-diff bundled Android & Windows clients." || true
+            fi
+            gh release upload app-latest \
+              dist-apk-latest/stellasora-cn-uncensor-android-diff-release.apk \
+              dist-apk-latest/stellasora-cn-uncensor-android-diff-debug.apk \
+              dist-apk-latest/SHA256SUMS-android.txt \
+              --clobber
           fi
 
       - name: Write job summary

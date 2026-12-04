@@ -1,19 +1,22 @@
-# Gradle & Android build artifacts
+# Gradle & KMP / Android / Desktop build artifacts
 .gradle/
 .kotlin/
 /build/
-/android/.gradle/
-/android/.kotlin/
-/android/build/
-/android/app/build/
-/android/app/release/
-/android/captures/
+/client/.gradle/
+/client/.kotlin/
+/client/build/
+/client/shared/build/
+/client/androidApp/build/
+/client/androidApp/release/
+/client/desktopApp/build/
+/client/captures/
 .externalNativeBuild/
 .cxx/
 *.apk
 *.aab
 *.ap_
 *.dex
+*.msi
 local.properties
 
 # IDE files
@@ -25,7 +28,8 @@ Thumbs.db
 # Generated patch outputs & local analysis dumps (published via GitHub Releases / R2)
 /outputs/
 /dist/
-/android/app/src/main/assets/proxy/
+/client/androidApp/src/main/assets/proxy/
+/client/desktopApp/src/main/resources/proxy/
 
 # Python / uv builder caches & virtual environments
 proxy/builder/.venv/
