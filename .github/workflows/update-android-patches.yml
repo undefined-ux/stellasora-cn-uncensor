@@ -318,27 +318,18 @@ jobs:
       - name: Write release summary
         run: cat proxy/builder/dist/release/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
-  build-and-release-apk:
-    name: Build & Release Android APK (Bundled Diff)
+  build-and-release-clients:
+    name: Build & Release Android + Windows Clients (Bundled Diff)
     needs: [check, build-and-release]
     if: needs.check.outputs.needs_update == 'true' && inputs.dry_run != true && inputs.build_apk != false
-    uses: ./.github/workflows/build-android-apk.yml
+    uses: ./.github/workflows/build-clients.yml
     with:
+      targets: all
       release_tag: "app-v1.0-cn${{ needs.check.outputs.cn_latest_res_ver }}"
-      app_version_name: "1.0"
-      patch_tag: ${{ needs.check.outputs.tag }}
+      app_version_name: "1.0.0"
+      android_patch_tag: ${{ needs.check.outputs.tag }}
       bundle_diff_assets: true
     secrets:
       ANDROID_APK_RELEASE_CERT_BASE64: ${{ secrets.ANDROID_APK_RELEASE_CERT_BASE64 }}
       ANDROID_APK_RELEASE_CERT_ALIAS: ${{ secrets.ANDROID_APK_RELEASE_CERT_ALIAS }}
       ANDROID_APK_RELEASE_CERT_PASSWORD: ${{ secrets.ANDROID_APK_RELEASE_CERT_PASSWORD }}
-
-  build-and-release-windows:
-    name: Build & Release Windows Client (Bundled Diff)
-    needs: [check, build-and-release]
-    if: needs.check.outputs.needs_update == 'true' && inputs.dry_run != true && inputs.build_apk != false
-    uses: ./.github/workflows/build-windows-client.yml
-    with:
-      release_tag: "app-v1.0-cn${{ needs.check.outputs.cn_latest_res_ver }}"
-      app_version_name: "1.0.0"
-      bundle_diff_assets: true

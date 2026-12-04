@@ -205,8 +205,7 @@ flowchart LR
 | 工作流 | 触发方式 | 职责 |
 | :--- | :--- | :--- |
 | [update-android-patches.yml](.github/workflows/update-android-patches.yml) | 每 6 小时定时巡检 + 手动触发 | 自动检测国服/国际服 CDN 更新 → 构建并校验 Diff 与 Full 包 → 刷新 `worker-and-latest` 滚动源（可选同步 R2）→ 发布 `patch-and-*` Release → 自动联动构建新版 Android & Windows 客户端 |
-| [build-android-apk.yml](.github/workflows/build-android-apk.yml) | 推送 `app-v*` 标签 / 被补丁流联动 / 手动触发 | 拉取最新 Android Diff 资产打入 APK → 运行单元测试、`assembleDebug` 与 `assembleRelease`（正式签名）→ 发布 `app-v*` 并刷新滚动 `app-latest` 直链 |
-| [build-windows-client.yml](.github/workflows/build-windows-client.yml) | 推送 `app-v*` 标签 / 被补丁流联动 / 手动触发 | 拉取或现场构建最新 Windows Diff 资产打入客户端 → 运行单元测试并构建 `.msi` 与便携 `.zip` → 发布 `app-v*` 并刷新滚动 `app-latest` 直链 |
+| [build-clients.yml](.github/workflows/build-clients.yml) | 推送 `app-v*` 标签 / 被补丁流联动 / 手动触发（可选 `all` / `android` / `windows`） | 通过 Matrix 复用公共构建步骤并行构建 Android（APK 正式/调试版）与 Windows（`.msi` 安装包与便携 `.zip`），统一发布 `app-v*` 并刷新滚动 `app-latest` 直链 |
 | [deploy-worker.yml](.github/workflows/deploy-worker.yml) | 修改 `proxy/cf-worker/**`（排除 `*.md`）推送 / PR / 手动触发 | 运行 Worker 单元测试与 TypeScript 类型检查；配置 `CLOUDFLARE_API_TOKEN` 与 `CLOUDFLARE_ACCOUNT_ID` 后自动部署（推荐用于本 SHA-256 仓库） |
 | [builder-ci.yml](.github/workflows/builder-ci.yml) | 修改 `proxy/builder/**` 推送 / PR | 运行 `stella-builder` 全量 `pytest` 单元测试 |
 | [secret-scan.yml](.github/workflows/secret-scan.yml) | 全部 Push / PR / 手动触发 | 双重门禁：拦截 `.env` / `.dev.vars` / `*.keystore` 等敏感文件 + 校验和验证版 **Gitleaks v8.30.1** 扫描工作树与提交区间，防止鉴权密钥泄露 |
@@ -243,8 +242,7 @@ flowchart LR
 ├── .pre-commit-config.yaml             # pre-commit 框架配置
 └── .github/workflows/
     ├── update-android-patches.yml      # 定时检查 CDN 更新 -> patch-and-* -> worker-and-latest -> 联动 APK
-    ├── build-android-apk.yml           # Android APK 独立构建与 app-* Release 发布
-    ├── build-windows-client.yml        # Windows 桌面客户端便携包与 MSI 安装包构建与发布
+    ├── build-clients.yml               # Android + Windows 双端 Matrix 统一构建与 app-* / app-latest 发布
     ├── deploy-worker.yml               # Cloudflare Worker 单元测试、类型检查与可选自动部署
     ├── builder-ci.yml                  # proxy/builder 单元测试 CI
     └── secret-scan.yml                 # Gitleaks 密钥泄露与敏感文件门禁 CI

@@ -1,0 +1,486 @@
+name: Build & Release Clients (Android & Windows)
+
+on:
+  push:
+    tags:
+      - "app-v*"
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Client platforms to build"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - android
+          - windows
+      release_tag:
+        description: "Release tag (e.g. app-v1.0.1-cn2612041346; leave empty to auto-generate)"
+        required: false
+        type: string
+        default: ""
+      app_version_name:
+        description: "App versionName / package version (default: 1.0.0)"
+        required: false
+        type: string
+        default: "1.0.0"
+      android_patch_tag:
+        description: "Android patch release tag (patch-and-*; default: latest)"
+        required: false
+        type: string
+        default: ""
+      windows_patch_tag:
+        description: "Windows patch release tag (patch-win-*; default: latest or live build)"
+        required: false
+        type: string
+        default: ""
+      bundle_diff_assets:
+        description: "Bundle full diff routes.db & deltas/ into clients and refresh app-latest"
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      targets:
+        description: "Client platforms to build (all, android, windows)"
+        required: false
+        type: string
+        default: "all"
+      release_tag:
+        description: "Client release tag (e.g. app-v1.0-cn<RES_VER>)"
+        required: true
+        type: string
+      app_version_name:
+        description: "App versionName / package version"
+        required: false
+        type: string
+        default: "1.0.0"
+      android_patch_tag:
+        description: "Android patch release tag (patch-and-*)"
+        required: false
+        type: string
+        default: ""
+      windows_patch_tag:
+        description: "Windows patch release tag (patch-win-*)"
+        required: false
+        type: string
+        default: ""
+      bundle_diff_assets:
+        description: "Bundle diff assets into clients and refresh app-latest"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      ANDROID_APK_RELEASE_CERT_BASE64:
+        required: false
+      ANDROID_APK_RELEASE_CERT_ALIAS:
+        required: false
+      ANDROID_APK_RELEASE_CERT_PASSWORD:
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-clients
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve Release Metadata & Build Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      app_version_name: ${{ steps.meta.outputs.app_version_name }}
+      app_version_code: ${{ steps.meta.outputs.app_version_code }}
+      android_patch_tag: ${{ steps.meta.outputs.android_patch_tag }}
+      windows_patch_tag: ${{ steps.meta.outputs.windows_patch_tag }}
+      bundle_diff: ${{ steps.meta.outputs.bundle_diff }}
+      targets: ${{ steps.meta.outputs.targets }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Resolve shared release tag, patch tags & target matrix
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_APP_VER: ${{ inputs.app_version_name }}
+          INPUT_AND_PATCH_TAG: ${{ inputs.android_patch_tag }}
+          INPUT_WIN_PATCH_TAG: ${{ inputs.windows_patch_tag }}
+          INPUT_BUNDLE_DIFF: ${{ inputs.bundle_diff_assets }}
+        run: |
+          TARGETS="${INPUT_TARGETS:-all}"
+          BUNDLE_DIFF="${INPUT_BUNDLE_DIFF:-true}"
+          APP_VER="${INPUT_APP_VER:-1.0.0}"
+          AND_PATCH_TAG="${INPUT_AND_PATCH_TAG}"
+          WIN_PATCH_TAG="${INPUT_WIN_PATCH_TAG}"
+
+          if [ "$BUNDLE_DIFF" = "true" ]; then
+            if [ -z "$AND_PATCH_TAG" ]; then
+              AND_PATCH_TAG=$(gh release list --exclude-drafts --limit 50 --json tagName --jq 'map(select(.tagName | startswith("patch-and-"))) | .[0].tagName // empty')
+            fi
+            if [ -z "$WIN_PATCH_TAG" ]; then
+              WIN_PATCH_TAG=$(gh release list --exclude-drafts --limit 50 --json tagName --jq 'map(select(.tagName | startswith("patch-win-"))) | .[0].tagName // empty')
+            fi
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF_NAME}" == app-v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            APP_VER="${RELEASE_TAG#app-v}"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
+          elif [ -n "$AND_PATCH_TAG" ]; then
+            CN_PART=$(echo "$AND_PATCH_TAG" | sed -nE 's/.*-(cn[0-9A-Za-z._-]+)-intl.*/\1/p')
+            if [ -n "$CN_PART" ]; then
+              RELEASE_TAG="app-v${APP_VER}-${CN_PART}"
+            else
+              RELEASE_TAG="app-v${APP_VER}-r${GITHUB_RUN_NUMBER}"
+            fi
+          else
+            RELEASE_TAG="app-v${APP_VER}-r${GITHUB_RUN_NUMBER}"
+          fi
+
+          APP_VERSION_CODE="${GITHUB_RUN_NUMBER:-1}"
+
+          MATRIX=$(jq -cn \
+            --arg targets "$TARGETS" \
+            --arg and_patch "$AND_PATCH_TAG" \
+            --arg win_patch "$WIN_PATCH_TAG" \
+            '{
+              include: ([
+                {
+                  target: "android",
+                  label: "Android APK",
+                  os: "ubuntu-latest",
+                  platform_code: "and",
+                  patch_tag: $and_patch,
+                  diff_zip_pattern: "stellasora-android-diff-*.zip",
+                  assets_dest: "client/androidApp/src/main/assets/proxy",
+                  gradlew: "./gradlew",
+                  gradle_tasks: ":shared:desktopTest :androidApp:testDebugUnitTest :androidApp:assembleDebug :androidApp:assembleRelease"
+                },
+                {
+                  target: "windows",
+                  label: "Windows x64",
+                  os: "windows-latest",
+                  platform_code: "win",
+                  patch_tag: $win_patch,
+                  diff_zip_pattern: "stellasora-windows-diff-*.zip",
+                  assets_dest: "client/desktopApp/src/main/resources/proxy/win",
+                  gradlew: "./gradlew.bat",
+                  gradle_tasks: ":shared:desktopTest :desktopApp:test :desktopApp:createDistributable :desktopApp:packageMsi"
+                }
+              ] | map(select($targets == "all" or .target == $targets)))
+            }')
+
+          if [ "$(echo "$MATRIX" | jq '.include | length')" -eq 0 ]; then
+            echo "Error: Unsupported targets='${TARGETS}' (expected all, android, or windows)" >&2
+            exit 1
+          fi
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "app_version_name=${APP_VER}"
+            echo "app_version_code=${APP_VERSION_CODE}"
+            echo "android_patch_tag=${AND_PATCH_TAG}"
+            echo "windows_patch_tag=${WIN_PATCH_TAG}"
+            echo "bundle_diff=${BUNDLE_DIFF}"
+            echo "targets=${TARGETS}"
+            echo "matrix=${MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release_tag=${RELEASE_TAG}, version=${APP_VER} (code=${APP_VERSION_CODE}), targets=${TARGETS}"
+          echo "Patch tags: android=${AND_PATCH_TAG:-build-live}, windows=${WIN_PATCH_TAG:-build-live}"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+          cache-dependency-path: |
+            client/**/*.gradle*
+            client/gradle/libs.versions.toml
+
+      - name: Install uv (for live diff build fallback)
+        if: needs.resolve.outputs.bundle_diff == 'true' && matrix.patch_tag == ''
+        uses: astral-sh/setup-uv@v10.4.1
+        with:
+          python-version: "3.12"
+
+      - name: Prepare ${{ matrix.label }} diff assets
+        if: needs.resolve.outputs.bundle_diff == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLATFORM_CODE: ${{ matrix.platform_code }}
+          PATCH_TAG: ${{ matrix.patch_tag }}
+          DIFF_ZIP_PATTERN: ${{ matrix.diff_zip_pattern }}
+          ASSETS_DEST: ${{ matrix.assets_dest }}
+          UV_DEFAULT_INDEX: https://pypi.org/simple
+          PYTHONUNBUFFERED: "1"
+        run: |
+          mkdir -p "${ASSETS_DEST}"
+          BUNDLED=false
+
+          if [ -n "$PATCH_TAG" ]; then
+            DL_DIR="/tmp/patch-${PLATFORM_CODE}-download"
+            mkdir -p "$DL_DIR"
+            gh release download "$PATCH_TAG" \
+              --pattern "${DIFF_ZIP_PATTERN}" \
+              --dir "$DL_DIR" || true
+            DIFF_ZIP=$(find "$DL_DIR" -maxdepth 1 -name "${DIFF_ZIP_PATTERN}" | head -n 1)
+            if [ -n "$DIFF_ZIP" ]; then
+              unzip -o "$DIFF_ZIP" "routes.db" "deltas/*" -d "${ASSETS_DEST}"
+              BUNDLED=true
+            elif [ "${PLATFORM_CODE}" = "and" ]; then
+              echo "Error: ${DIFF_ZIP_PATTERN} not found in release ${PATCH_TAG}" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "$BUNDLED" != "true" ]; then
+            echo "Building fresh ${PLATFORM_CODE} proxy-delta diff via stella-builder..."
+            (
+              cd proxy/builder
+              uv sync --python 3.12
+              uv run stella-builder build \
+                --platform "${PLATFORM_CODE}" \
+                --mode proxy-delta \
+                --out-dir "out/${PLATFORM_CODE}-diff" \
+                --cache-dir .cache/stella-builder \
+                --workers 4
+              uv run stella-builder verify "out/${PLATFORM_CODE}-diff"
+            )
+            cp "proxy/builder/out/${PLATFORM_CODE}-diff/routes.db" "${ASSETS_DEST}/routes.db"
+            cp -r "proxy/builder/out/${PLATFORM_CODE}-diff/deltas" "${ASSETS_DEST}/deltas"
+          fi
+
+          ls -lh "${ASSETS_DEST}"
+          echo "Bundled $(find "${ASSETS_DEST}/deltas" -type f 2>/dev/null | wc -l) ${PLATFORM_CODE} delta files."
+
+      - name: Accept Android SDK licenses
+        if: matrix.target == 'android'
+        shell: bash
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Prepare Android release signing keystore
+        id: signing
+        if: matrix.target == 'android'
+        shell: bash
+        env:
+          CERT_B64: ${{ secrets.ANDROID_APK_RELEASE_CERT_BASE64 }}
+          CERT_ALIAS: ${{ secrets.ANDROID_APK_RELEASE_CERT_ALIAS }}
+          CERT_PW: ${{ secrets.ANDROID_APK_RELEASE_CERT_PASSWORD }}
+        run: |
+          if [ -z "$CERT_B64" ] || [ -z "$CERT_ALIAS" ] || [ -z "$CERT_PW" ]; then
+            echo "Error: Missing required release signing secrets (ANDROID_APK_RELEASE_CERT_BASE64, ANDROID_APK_RELEASE_CERT_ALIAS, ANDROID_APK_RELEASE_CERT_PASSWORD)." >&2
+            exit 1
+          fi
+          printf '%s' "$CERT_B64" | tr -d '[:space:]' | base64 --decode > /tmp/release.keystore
+          chmod 600 /tmp/release.keystore
+          echo "keystore_path=/tmp/release.keystore" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests & build ${{ matrix.label }}
+        working-directory: client
+        shell: bash
+        env:
+          APP_VERSION_NAME: ${{ needs.resolve.outputs.app_version_name }}
+          APP_VERSION_CODE: ${{ needs.resolve.outputs.app_version_code }}
+          ANDROID_APK_RELEASE_CERT_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_APK_RELEASE_CERT_ALIAS: ${{ secrets.ANDROID_APK_RELEASE_CERT_ALIAS }}
+          ANDROID_APK_RELEASE_CERT_PASSWORD: ${{ secrets.ANDROID_APK_RELEASE_CERT_PASSWORD }}
+        run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+          fi
+          ${{ matrix.gradlew }} ${{ matrix.gradle_tasks }} --no-daemon --stacktrace
+
+      - name: Clean up temporary keystore
+        if: always() && matrix.target == 'android'
+        shell: bash
+        run: rm -f /tmp/release.keystore
+
+      - name: Package Android APK artifacts
+        if: matrix.target == 'android'
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          BUNDLE_DIFF: ${{ needs.resolve.outputs.bundle_diff }}
+        run: |
+          mkdir -p dist-release dist-latest
+          RELEASE_APK_SRC=$(find client/androidApp/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)
+          if [ -z "$RELEASE_APK_SRC" ]; then
+            echo "Error: No signed release APK found under client/androidApp/build/outputs/apk/release" >&2
+            exit 1
+          fi
+          DEBUG_APK_SRC=$(find client/androidApp/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
+          if [ -z "$DEBUG_APK_SRC" ]; then
+            echo "Error: No debug APK found under client/androidApp/build/outputs/apk/debug" >&2
+            exit 1
+          fi
+
+          RELEASE_APK_NAME="stellasora-cn-uncensor-${TAG}-release.apk"
+          DEBUG_APK_NAME="stellasora-cn-uncensor-${TAG}-debug.apk"
+          cp "$RELEASE_APK_SRC" "dist-release/${RELEASE_APK_NAME}"
+          cp "$DEBUG_APK_SRC" "dist-release/${DEBUG_APK_NAME}"
+          (cd dist-release && sha256sum "${RELEASE_APK_NAME}" "${DEBUG_APK_NAME}" > SHA256SUMS-android.txt)
+
+          if [ "${BUNDLE_DIFF}" = "true" ]; then
+            cp "dist-release/${RELEASE_APK_NAME}" "dist-latest/stellasora-cn-uncensor-android-diff-release.apk"
+            cp "dist-release/${DEBUG_APK_NAME}" "dist-latest/stellasora-cn-uncensor-android-diff-debug.apk"
+            (cd dist-latest && sha256sum stellasora-cn-uncensor-android-diff-release.apk stellasora-cn-uncensor-android-diff-debug.apk > SHA256SUMS-android.txt)
+          fi
+          ls -lh dist-release dist-latest
+
+      - name: Package Windows x64 artifacts
+        if: matrix.target == 'windows'
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          BUNDLE_DIFF: ${{ needs.resolve.outputs.bundle_diff }}
+        run: |
+          mkdir -p dist-release dist-latest
+          PORTABLE_NAME="stellasora-cn-uncensor-${TAG}-windows-x64-portable.zip"
+          PORTABLE_ZIP="dist-release/${PORTABLE_NAME}"
+          pwsh -NoProfile -Command "Compress-Archive -Path 'client/desktopApp/build/compose/binaries/main/app/StellaSoraCNUncensor/*' -DestinationPath '${PORTABLE_ZIP}' -Force"
+
+          MSI_SRC=$(find client/desktopApp/build/compose/binaries/main/msi -maxdepth 1 -name '*.msi' | head -n 1)
+          if [ -z "$MSI_SRC" ]; then
+            echo "Error: No Windows MSI found under client/desktopApp/build/compose/binaries/main/msi" >&2
+            exit 1
+          fi
+          MSI_NAME="stellasora-cn-uncensor-${TAG}-windows-x64.msi"
+          cp "$MSI_SRC" "dist-release/${MSI_NAME}"
+          (cd dist-release && sha256sum "${MSI_NAME}" "${PORTABLE_NAME}" > SHA256SUMS-windows.txt)
+
+          if [ "${BUNDLE_DIFF}" = "true" ]; then
+            cp "dist-release/${MSI_NAME}" "dist-latest/stellasora-cn-uncensor-windows-diff-x64.msi"
+            cp "dist-release/${PORTABLE_NAME}" "dist-latest/stellasora-cn-uncensor-windows-diff-x64-portable.zip"
+            (cd dist-latest && sha256sum stellasora-cn-uncensor-windows-diff-x64.msi stellasora-cn-uncensor-windows-diff-x64-portable.zip > SHA256SUMS-windows.txt)
+          fi
+          ls -lh dist-release dist-latest
+
+      - name: Upload built artifacts for publish job
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-dist-${{ matrix.target }}
+          path: |
+            dist-release/
+            dist-latest/
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release & Rolling app-latest
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download built client artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: client-dist-*
+          path: artifacts
+
+      - name: Publish versioned release & refresh app-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          APP_VER: ${{ needs.resolve.outputs.app_version_name }}
+          APP_CODE: ${{ needs.resolve.outputs.app_version_code }}
+          AND_PATCH_TAG: ${{ needs.resolve.outputs.android_patch_tag }}
+          WIN_PATCH_TAG: ${{ needs.resolve.outputs.windows_patch_tag }}
+          BUNDLE_DIFF: ${{ needs.resolve.outputs.bundle_diff }}
+          TARGETS: ${{ needs.resolve.outputs.targets }}
+        run: |
+          shopt -s nullglob
+          mkdir -p combined-release combined-latest
+
+          for dir in artifacts/client-dist-*; do
+            if [ -d "$dir/dist-release" ]; then
+              cp "$dir"/dist-release/* combined-release/ || true
+            fi
+            if [ -d "$dir/dist-latest" ]; then
+              cp "$dir"/dist-latest/* combined-latest/ || true
+            fi
+          done
+
+          RELEASE_ASSETS=(combined-release/*)
+          if [ "${#RELEASE_ASSETS[@]}" -eq 0 ]; then
+            echo "Error: No packaged client assets found to publish" >&2
+            exit 1
+          fi
+
+          {
+            echo "## Stella Sora CN Uncensor 客户端 (\`${TAG}\`)"
+            echo ""
+            echo "- **版本号**：\`versionName=${APP_VER}\` / \`versionCode=${APP_CODE}\`"
+            echo "- **Android 内置补丁基准**：\`${AND_PATCH_TAG:-动态/现场构建}\`"
+            echo "- **Windows 内置补丁基准**：\`${WIN_PATCH_TAG:-现场构建 (stella-builder win)}\`"
+            echo ""
+            echo "### 发布产物"
+            echo ""
+            for f in combined-release/*; do
+              name=$(basename "$f")
+              case "$name" in
+                SHA256SUMS-*.txt) continue ;;
+              esac
+              size=$(du -h "$f" | awk '{print $1}')
+              sha=$(sha256sum "$f" | awk '{print $1}')
+              echo "- \`${name}\` (${size})"
+              echo "  - SHA-256：\`${sha}\`"
+            done
+            echo ""
+            echo "> 说明："
+            echo "> - Android Release 与 Debug APK 签名不同，相互切换安装时需先卸载旧版本。"
+            echo "> - 客户端 Release 使用 \`app-*\` 标签，与资源补丁 Release（\`patch-and-*\`）分开管理。"
+          } > release-notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets with --clobber..."
+            gh release upload "$TAG" "${RELEASE_ASSETS[@]}" --clobber
+            if [ "${TARGETS}" = "all" ]; then
+              gh release edit "$TAG" \
+                --title "App ${TAG}" \
+                --notes-file release-notes.md
+            fi
+          else
+            echo "Creating new client release $TAG..."
+            gh release create "$TAG" "${RELEASE_ASSETS[@]}" \
+              --title "App ${TAG}" \
+              --notes-file release-notes.md
+          fi
+
+          LATEST_ASSETS=(combined-latest/*)
+          if [ "${BUNDLE_DIFF}" = "true" ] && [ "${#LATEST_ASSETS[@]}" -gt 0 ]; then
+            if ! gh release view app-latest >/dev/null 2>&1; then
+              gh release create app-latest \
+                --prerelease \
+                --latest=false \
+                --title "Latest Full-Diff Clients (Rolling)" \
+                --notes "Rolling direct-download release for the latest full-diff bundled Android & Windows clients." || true
+            fi
+            gh release upload app-latest "${LATEST_ASSETS[@]}" --clobber
+          fi
+
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
