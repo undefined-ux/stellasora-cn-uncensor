@@ -18,12 +18,13 @@
 > [!TIP]
 > 由于未配置自定义域名，可能存在 CF Worker 在部分区域被阻断现象，需自行处理。
 
-Android 官服需要在本地 `/sdcard/Android/data/com.RoamingStar.StellaSora/files/client_config_local.ini` 写入：
+Android 官服需要在本地 `/sdcard/Android/data/com.RoamingStar.StellaSora/files/client_config.ini` 写入：
 
 ```json
 {"LocalResServerUrl":"https://stellasora-cn-uncensor-router.undefined-1.workers.dev"}
 ```
 
+b服、PC端理论同理 替换文件内容到对应文件即可
 > 推荐点击页首 **Deploy to Cloudflare** 按钮部署到**你自己的 Cloudflare 免费账户**（零信用卡、零 R2、内置多层限流与熔断、自动追踪本仓库 `worker-and-latest` 预生成完整补丁源），并将上面的地址替换为你的 Worker 域名。
 
 ### App
@@ -31,7 +32,7 @@ Android 官服需要在本地 `/sdcard/Android/data/com.RoamingStar.StellaSora/f
 > [!WARNING]
 > 需要保证网络环境可访问 [悠星台服 CDN](https://nova-static.stargazer-games.com)。
 
-安装 App 后，使用 [Shizuku](https://github.com/rikkaapps/shizuku) / Root 授权后自动写入配置文件，或使用文件管理器打开 `/sdcard/Android/data/com.RoamingStar.StellaSora/files/client_config_local.ini` 写入：
+安装 App 后，使用 [Shizuku](https://github.com/rikkaapps/shizuku) / Root 授权后自动写入配置文件，或使用文件管理器打开 `/sdcard/Android/data/com.RoamingStar.StellaSora/files/client_config.ini` 写入：
 
 ```json
 {"LocalResServerUrl":"http://127.0.0.1:5123"}
