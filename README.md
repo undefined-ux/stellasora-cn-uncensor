@@ -1,12 +1,31 @@
-# Stella Sora CN Uncensor (`stellasora-cn-uncensor`)
+# Stella Sora CN Uncensor
 
-面向《星塔旅人》（Stella Sora）国服的 **Android 本地反向代理客户端**、**自动化反和谐资源构建层** 与 **Cloudflare Worker 零 CPU 耗时云端反代路由器**。
+面向《星塔旅人》（Stella Sora）国服的自动化反和谐资源
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/undefined-ux/stellasora-cn-uncensor/tree/master/proxy/cf-worker)
 
-> 点击上方按钮可将 `proxy/cf-worker/` 一键部署到你自己的 Cloudflare 账户（自动绑定 Git 自动构建更新，默认零 R2、零信用卡、内置多层限流与熔断保护，自动拉取本仓库 `worker-and-latest` 预生成完整补丁源）。
 
-## 仓库结构（Android App 与 Proxy 彻底隔离）
+> [!NOTE]
+> 工具为在Openai和Google星塔许愿出的神器 对边缘情况考虑可能不足
+>
+> 考虑到CloudFlare Free Tier的限制 可能存在超出免费额度导致的服务不可用 推荐自行部署或等待额度恢复
+
+## Usage
+
+CF Worker
+> [!TIP]
+> 由于未配置自定义域名 故可能存在CF Worker在部分区域被阻断现象 需自行处理
+
+Android 官服需要在本地`/sdcard/Android/data/com.RoamingStar.StellaSora/files/client_config_local.ini` 写入 `{"LocalResServerUrl":"https://stellasora-cn-uncensor-router.undefined-1.workers.dev"}`
+  
+App 
+> [!WARNING]
+> 需要保证网络环境可访问[悠星台服CDN](nova-static.stargazer-games.com)
+
+安装app后， 使用[Shizuku](https://github.com/rikkaapps/shizuku)/Root授权后自动写入配置文件, 或使用文件管理器打开`/sdcard/Android/data/com.RoamingStar.StellaSora/files/client_config_local.ini` 写入 `{"LocalResServerUrl":"http://127.0.0.1:5123"}`
+
+
+## 仓库结构
 
 ```text
 .
