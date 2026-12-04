@@ -223,17 +223,17 @@ jobs:
 
       - name: Sync pre-rendered full patch site to Cloudflare R2 (optional)
         env:
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
           CF_R2_BUCKET: ${{ secrets.CF_R2_BUCKET }}
           AWS_DEFAULT_REGION: auto
         run: |
-          if [ -z "$CF_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$CF_R2_BUCKET" ]; then
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$CF_R2_BUCKET" ]; then
             echo "Cloudflare R2 secrets not configured; skipping R2 sync."
             exit 0
           fi
-          ENDPOINT="https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
           echo "Syncing pre-rendered full patch site to R2 bucket ${CF_R2_BUCKET}..."
           # 1. Upload full .unity3d bundles first (before switching manifests/meta)
           aws s3 sync proxy/builder/dist/r2-site/and/data/full "s3://${CF_R2_BUCKET}/and/data/full" \

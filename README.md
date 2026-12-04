@@ -133,7 +133,7 @@ flowchart LR
    > - **Build watch paths（监控目录 / `path_includes`）**：`proxy/cf-worker/*`（避免改动客户端或文档时误触发构建）
    > - **Deploy command**：`npx wrangler deploy`
    >
-   > （若关联 SHA-256 Git 仓库遇到 clone 兼容问题，可改用 [.github/workflows/deploy-worker.yml](.github/workflows/deploy-worker.yml) 部署。）
+   > （本仓库采用 SHA-256 Git 对象格式，Cloudflare Workers Builds 原生 Git 拉取目前会在 `Cloning repository...` 阶段失败；自动部署推荐改用 [.github/workflows/deploy-worker.yml](.github/workflows/deploy-worker.yml)，配置 `CLOUDFLARE_API_TOKEN` 与 `CLOUDFLARE_ACCOUNT_ID` Secrets 即可。）
 2. 部署完成后访问 `https://<你的Worker域名>/health` 或 `/_router/status` 确认已加载最新 `worker-and-latest` 版本。
 3. 将游戏配置中的 `LocalResServerUrl` 设为你的 Worker 域名（或直接在客户端中填入该地址并一键写入）：
    ```json
@@ -207,7 +207,7 @@ flowchart LR
 | [update-android-patches.yml](.github/workflows/update-android-patches.yml) | 每 6 小时定时巡检 + 手动触发 | 自动检测国服/国际服 CDN 更新 → 构建并校验 Diff 与 Full 包 → 刷新 `worker-and-latest` 滚动源（可选同步 R2）→ 发布 `patch-and-*` Release → 自动联动构建新版 Android & Windows 客户端 |
 | [build-android-apk.yml](.github/workflows/build-android-apk.yml) | 推送 `app-v*` 标签 / 被补丁流联动 / 手动触发 | 拉取最新 Android Diff 资产打入 APK → 运行单元测试、`assembleDebug` 与 `assembleRelease`（正式签名）→ 发布 `app-v*` 并刷新滚动 `app-latest` 直链 |
 | [build-windows-client.yml](.github/workflows/build-windows-client.yml) | 推送 `app-v*` 标签 / 被补丁流联动 / 手动触发 | 拉取或现场构建最新 Windows Diff 资产打入客户端 → 运行单元测试并构建 `.msi` 与便携 `.zip` → 发布 `app-v*` 并刷新滚动 `app-latest` 直链 |
-| [deploy-worker.yml](.github/workflows/deploy-worker.yml) | 修改 `proxy/cf-worker/**` 推送 / PR | 运行 Worker 单元测试与 TypeScript 类型检查；配置了 `CLOUDFLARE_API_TOKEN` 时自动部署（默认亦可由 Cloudflare 原生 Git Builds 接管） |
+| [deploy-worker.yml](.github/workflows/deploy-worker.yml) | 修改 `proxy/cf-worker/**`（排除 `*.md`）推送 / PR / 手动触发 | 运行 Worker 单元测试与 TypeScript 类型检查；配置 `CLOUDFLARE_API_TOKEN` 与 `CLOUDFLARE_ACCOUNT_ID` 后自动部署（推荐用于本 SHA-256 仓库） |
 | [builder-ci.yml](.github/workflows/builder-ci.yml) | 修改 `proxy/builder/**` 推送 / PR | 运行 `stella-builder` 全量 `pytest` 单元测试 |
 | [secret-scan.yml](.github/workflows/secret-scan.yml) | 全部 Push / PR / 手动触发 | 双重门禁：拦截 `.env` / `.dev.vars` / `*.keystore` 等敏感文件 + 校验和验证版 **Gitleaks v8.30.1** 扫描工作树与提交区间，防止鉴权密钥泄露 |
 
