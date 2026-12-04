@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# 1. Always block forbidden secret / keystore / env filenames (covers binaries Gitleaks skips)
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/secret-scan.py --staged --files-only
+fi
+
+# 2. Run Gitleaks on staged changes if installed; otherwise fall back to built-in Python scanner
+if command -v gitleaks >/dev/null 2>&1; then
+  exec gitleaks git --pre-commit --staged --redact --verbose --config .gitleaks.toml
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+  echo "[pre-commit] gitleaks not found in PATH; running built-in Python secret scanner fallback." >&2
+  echo "[pre-commit] Tip: install gitleaks v8.30+ for full entropy & ruleset coverage." >&2
+  exec python3 scripts/secret-scan.py --staged
+fi
+
+echo "[pre-commit] ERROR: neither gitleaks nor python3 found in PATH; cannot verify staged secrets." >&2
+exit 1

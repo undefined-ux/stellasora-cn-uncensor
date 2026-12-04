@@ -19,32 +19,28 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    val keystorePath = providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull
-    val keystorePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").orNull
-    val keyAliasName = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
-    val keyAliasPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
-    val hasReleaseSigning = !keystorePath.isNullOrBlank() &&
-        !keystorePassword.isNullOrBlank() &&
-        !keyAliasName.isNullOrBlank() &&
-        !keyAliasPassword.isNullOrBlank()
+    val releaseCertPath = providers.environmentVariable("ANDROID_APK_RELEASE_CERT_PATH").orNull
+    val releaseCertAlias = providers.environmentVariable("ANDROID_APK_RELEASE_CERT_ALIAS").orNull
+    val releaseCertPassword = providers.environmentVariable("ANDROID_APK_RELEASE_CERT_PASSWORD").orNull
+    val hasReleaseSigning = !releaseCertPath.isNullOrBlank() &&
+        !releaseCertAlias.isNullOrBlank() &&
+        !releaseCertPassword.isNullOrBlank()
 
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(keystorePath!!)
-                storePassword = keystorePassword
-                keyAlias = keyAliasName
-                keyPassword = keyAliasPassword
+                storeFile = file(releaseCertPath!!)
+                storePassword = releaseCertPassword
+                keyAlias = releaseCertAlias
+                keyPassword = releaseCertPassword
             }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
             }
             optimization {
                 enable = true

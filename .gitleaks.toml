@@ -1,0 +1,66 @@
+title = "Stella Sora CN Uncensor Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "cloudflare-account-id"
+description = "Hardcoded Cloudflare Account ID (use CF_ACCOUNT_ID secret instead)"
+regex = '''(?i)(?:account_id|cf_account_id|cloudflare_account_id)\s*[:=]\s*['"]?([0-9a-f]{32})['"]?'''
+secretGroup = 1
+keywords = ["account_id", "cf_account_id", "cloudflare_account_id"]
+
+[[rules]]
+id = "cloudflare-workers-dev-url"
+description = "Hardcoded personal *.workers.dev deployment URL"
+regex = '''https?://[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*\.workers\.dev'''
+keywords = ["workers.dev"]
+
+[[rules]]
+id = "android-signing-password-literal"
+description = "Hardcoded Android signing storePassword or keyPassword literal"
+regex = '''(?i)\b(?:storePassword|keyPassword)\s*=\s*"([^"${}\s]{4,})"'''
+secretGroup = 1
+keywords = ["storepassword", "keypassword"]
+
+[[allowlists]]
+description = "Ignore dependency lockfiles containing package integrity hashes"
+paths = [
+  '''proxy/builder/uv\.lock$''',
+]
+
+[[allowlists]]
+description = "Ignore public game client CDN index AES-128 keys (non-auth game constants)"
+paths = [
+  '''proxy/builder/src/stella_builder/cdn\.py$''',
+  '''android/app/src/main/java/.*/AndroidCdnIndex\.kt$''',
+]
+regexes = [
+  '''Xf&FRcsYm48cJ2A@''',
+  '''owGYVDmfHrxi\^4pm''',
+]
+
+[[allowlists]]
+description = "Ignore unit test mock payloads and dummy fixtures"
+paths = [
+  '''android/app/src/test/.*Test\.kt$''',
+  '''proxy/builder/tests/test_.*\.py$''',
+  '''proxy/cf-worker/test/.*\.test\.mjs$''',
+]
+
+[[allowlists]]
+description = "Allow public demo Cloudflare Worker URL documented in README.md"
+condition = "AND"
+paths = [
+  '''^README\.md$''',
+]
+regexes = [
+  '''https://stellasora-cn-uncensor-router\.undefined-1\.workers\.dev''',
+]
+
+[[allowlists]]
+description = "Ignore audited pre-release historical commits where non-secret CF account_id was later removed in 0aa4094"
+commits = [
+  "47593c70cdfa5fa81ce27d406fc50aa23c3466e5852130b3aa1ea424479da718",
+  "db348a6a2a4ee062024c362dbec1305aeee64f156102be84eb85c640f841c584",
+]

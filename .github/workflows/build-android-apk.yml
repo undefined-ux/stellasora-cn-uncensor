@@ -47,14 +47,12 @@ on:
         type: boolean
         default: true
     secrets:
-      ANDROID_KEYSTORE_BASE64:
-        required: false
-      ANDROID_KEYSTORE_PASSWORD:
-        required: false
-      ANDROID_KEY_ALIAS:
-        required: false
-      ANDROID_KEY_PASSWORD:
-        required: false
+      ANDROID_APK_RELEASE_CERT_BASE64:
+        required: true
+      ANDROID_APK_RELEASE_CERT_ALIAS:
+        required: true
+      ANDROID_APK_RELEASE_CERT_PASSWORD:
+        required: true
 
 permissions:
   contents: write
@@ -150,35 +148,32 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           fi
 
-      - name: Prepare optional release signing keystore
+      - name: Prepare release signing keystore
         id: signing
         env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CERT_B64: ${{ secrets.ANDROID_APK_RELEASE_CERT_BASE64 }}
+          CERT_ALIAS: ${{ secrets.ANDROID_APK_RELEASE_CERT_ALIAS }}
+          CERT_PW: ${{ secrets.ANDROID_APK_RELEASE_CERT_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PW" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PW" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > /tmp/release.keystore
-            echo "keystore_path=/tmp/release.keystore" >> "$GITHUB_OUTPUT"
-            echo "mode=release-keystore" >> "$GITHUB_OUTPUT"
-          else
-            echo "keystore_path=" >> "$GITHUB_OUTPUT"
-            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+          if [ -z "$CERT_B64" ] || [ -z "$CERT_ALIAS" ] || [ -z "$CERT_PW" ]; then
+            echo "Error: Missing required release signing secrets (ANDROID_APK_RELEASE_CERT_BASE64, ANDROID_APK_RELEASE_CERT_ALIAS, ANDROID_APK_RELEASE_CERT_PASSWORD)." >&2
+            exit 1
           fi
+          printf '%s' "$CERT_B64" | tr -d '[:space:]' | base64 --decode > /tmp/release.keystore
+          chmod 600 /tmp/release.keystore
+          echo "keystore_path=/tmp/release.keystore" >> "$GITHUB_OUTPUT"
 
-      - name: Run Android unit tests & assembleRelease
+      - name: Run Android unit tests, assembleDebug & assembleRelease
         working-directory: android
         env:
           APP_VERSION_NAME: ${{ steps.meta.outputs.app_version_name }}
           APP_VERSION_CODE: ${{ steps.meta.outputs.app_version_code }}
-          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_APK_RELEASE_CERT_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_APK_RELEASE_CERT_ALIAS: ${{ secrets.ANDROID_APK_RELEASE_CERT_ALIAS }}
+          ANDROID_APK_RELEASE_CERT_PASSWORD: ${{ secrets.ANDROID_APK_RELEASE_CERT_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon --stacktrace
 
       - name: Package APK release assets & notes
         env:
@@ -186,30 +181,45 @@ jobs:
           APP_VER: ${{ steps.meta.outputs.app_version_name }}
           APP_CODE: ${{ steps.meta.outputs.app_version_code }}
           PATCH_TAG: ${{ steps.meta.outputs.patch_tag }}
-          SIGN_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           mkdir -p dist-apk
-          APK_SRC=$(find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)
-          if [ -z "$APK_SRC" ]; then
-            echo "Error: No release APK found under android/app/build/outputs/apk/release" >&2
+          RELEASE_APK_SRC=$(find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)
+          if [ -z "$RELEASE_APK_SRC" ]; then
+            echo "Error: No signed release APK found under android/app/build/outputs/apk/release" >&2
             exit 1
           fi
-          APK_NAME="stellasora-cn-uncensor-${TAG}.apk"
-          cp "$APK_SRC" "dist-apk/${APK_NAME}"
-          (cd dist-apk && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
-          APK_SIZE=$(du -h "dist-apk/${APK_NAME}" | awk '{print $1}')
-          APK_SHA=$(awk '{print $1}' dist-apk/SHA256SUMS.txt)
+          DEBUG_APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
+          if [ -z "$DEBUG_APK_SRC" ]; then
+            echo "Error: No debug APK found under android/app/build/outputs/apk/debug" >&2
+            exit 1
+          fi
+
+          RELEASE_APK_NAME="stellasora-cn-uncensor-${TAG}-release.apk"
+          DEBUG_APK_NAME="stellasora-cn-uncensor-${TAG}-debug.apk"
+          cp "$RELEASE_APK_SRC" "dist-apk/${RELEASE_APK_NAME}"
+          cp "$DEBUG_APK_SRC" "dist-apk/${DEBUG_APK_NAME}"
+          (cd dist-apk && sha256sum "${RELEASE_APK_NAME}" "${DEBUG_APK_NAME}" > SHA256SUMS.txt)
+
+          RELEASE_APK_SIZE=$(du -h "dist-apk/${RELEASE_APK_NAME}" | awk '{print $1}')
+          DEBUG_APK_SIZE=$(du -h "dist-apk/${DEBUG_APK_NAME}" | awk '{print $1}')
+          RELEASE_APK_SHA=$(awk -v f="${RELEASE_APK_NAME}" '$2 == f {print $1}' dist-apk/SHA256SUMS.txt)
+          DEBUG_APK_SHA=$(awk -v f="${DEBUG_APK_NAME}" '$2 == f {print $1}' dist-apk/SHA256SUMS.txt)
 
           cat > dist-apk/release-notes.md <<EOF
           ## Stella Sora CN Uncensor Android 客户端 (\`${TAG}\`)
 
-          - **APK 文件**：\`${APK_NAME}\` (${APK_SIZE})
+          - **Release APK（正式版，推荐安装）**：\`${RELEASE_APK_NAME}\` (${RELEASE_APK_SIZE})
+            - 签名方式：\`release-keystore\`
+            - SHA-256：\`${RELEASE_APK_SHA}\`
+          - **Debug APK（调试版）**：\`${DEBUG_APK_NAME}\` (${DEBUG_APK_SIZE})
+            - 签名方式：\`debug\`
+            - SHA-256：\`${DEBUG_APK_SHA}\`
           - **版本号**：\`versionName=${APP_VER}\` / \`versionCode=${APP_CODE}\`
           - **内置补丁基准**：\`${PATCH_TAG:-无内置补丁（纯动态路由）}\`
-          - **签名方式**：\`${SIGN_MODE}\`
-          - **SHA-256**：\`${APK_SHA}\`
 
-          > 说明：客户端 Release 使用 \`app-*\` 标签，与资源补丁 Release（\`patch-and-*\`）分开管理。
+          > 说明：
+          > - Release 与 Debug 版本签名不同，相互切换安装时需先卸载旧版本。
+          > - 客户端 Release 使用 \`app-*\` 标签，与资源补丁 Release（\`patch-and-*\`）分开管理。
           EOF
 
           ls -lh dist-apk

@@ -41,3 +41,16 @@ proxy/builder/dist/
 proxy/cf-worker/node_modules/
 proxy/cf-worker/.wrangler/
 proxy/cf-worker/dist/
+
+# Secrets, local env files & Android signing keys
+.env
+.env.*
+!.env.example
+**/.dev.vars
+**/.dev.vars.*
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+
