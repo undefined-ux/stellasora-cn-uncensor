@@ -27,10 +27,10 @@ This repository has **three strictly isolated subprojects** plus CI workflows an
   - Preserve multi-layer rate limiters (`[[ratelimits]]`: `period` must be `10` or `60`) and isolate circuit breakers (`WINDOW_MAX_ORIGIN_BYTES`, `MAX_CONCURRENT_ORIGIN_FETCHES`, `EMERGENCY_BYPASS`).
   - Do not hardcode personal `*.workers.dev` URLs anywhere in the repo.
 - **Release Tag Separation**:
-  - Patch releases use `patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>` (`--latest`, provides `release-meta.json` for README dynamic version widgets).
+  - Patch releases use `patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>` (`--latest`, includes `release-meta.json`).
   - Versioned client releases use `app-v<APP_VER>-cn<CN_RES_VER>` (or `app-v<APP_VER>`).
   - Rolling full-diff client downloads use `app-latest` (`--prerelease --latest=false`, stable asset names for README Android/Windows download widgets).
-  - Rolling CF Worker pre-rendered origin uses `worker-and-latest` (`--prerelease --latest=false` so it never hijacks the Latest release badge).
+  - Rolling CF Worker pre-rendered origin uses `worker-and-latest` (`--prerelease --latest=false` so it never hijacks the Latest release badge; its `worker-manifest.json` also drives README dynamic version widgets).
 - **Android Build & Signing**:
   - Release signing credentials come exclusively from environment variables (`ANDROID_APK_RELEASE_CERT_PATH`, `ANDROID_APK_RELEASE_CERT_ALIAS`, `ANDROID_APK_RELEASE_CERT_PASSWORD`; CI decodes `ANDROID_APK_RELEASE_CERT_BASE64` into the path). Never commit keystores or literal passwords.
   - Keep `androidResources.noCompress += listOf("unity3d", "db", "sspatch")` intact.

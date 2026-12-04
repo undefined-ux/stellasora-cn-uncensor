@@ -10,14 +10,14 @@
 
 <div align="center">
 
-<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/latest">
-  <img alt="Supported Game Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Flatest%2Fdownload%2Frelease-meta.json&query=%24.cn.game_ver&prefix=v&label=%E6%B8%B8%E6%88%8F%E7%89%88%E6%9C%AC%20%7C%20Game&style=for-the-badge&color=5865F2&labelColor=1E293B" />
+<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases">
+  <img alt="Supported Game Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest.json&query=%24.cn.gameVersion&prefix=v&label=%E6%B8%B8%E6%88%8F%E7%89%88%E6%9C%AC%20%7C%20Game&style=for-the-badge&color=5865F2&labelColor=1E293B" />
 </a>
-<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/latest">
-  <img alt="CN Latest Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Flatest%2Fdownload%2Frelease-meta.json&query=%24.cn.latest_res_ver&label=%E5%9B%BD%E6%9C%8D%E8%B5%84%E6%BA%90%20%7C%20CN%20Res&style=for-the-badge&color=16A34A&labelColor=1E293B" />
+<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases">
+  <img alt="CN Latest Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest.json&query=%24.cn.latestResVer&label=%E5%9B%BD%E6%9C%8D%E8%B5%84%E6%BA%90%20%7C%20CN%20Res&style=for-the-badge&color=16A34A&labelColor=1E293B" />
 </a>
-<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases/latest">
-  <img alt="INTL Reference Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Flatest%2Fdownload%2Frelease-meta.json&query=%24.foreign.latest_res_ver&label=%E5%9B%BD%E9%99%85%E6%9C%8D%E5%9F%BA%E5%87%86%20%7C%20INTL%20Res&style=for-the-badge&color=0EA5E9&labelColor=1E293B" />
+<a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases">
+  <img alt="INTL Reference Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest.json&query=%24.foreign.latestResVer&label=%E5%9B%BD%E9%99%85%E6%9C%8D%E5%9F%BA%E5%87%86%20%7C%20INTL%20Res&style=for-the-badge&color=0EA5E9&labelColor=1E293B" />
 </a>
 
 </div>
@@ -213,10 +213,10 @@ flowchart LR
 
 ### Release 标签体系
 
-- **`patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>`**（Latest 正式标签）：资源补丁正式发布（含 Android Diff zip、Full Pack zip、独立 `routes-android-diff.db` / `routes-android-full.db`、`release-meta.json` 与 `SHA256SUMS.txt`，驱动 README 版本状态 Widget）。
+- **`patch-and-v<GAME_VER>-cn<CN_RES_VER>-intl<INTL_RES_VER>`**：资源补丁正式发布（含 Android Diff zip、Full Pack zip、独立 `routes-android-diff.db` / `routes-android-full.db`、`release-meta.json` 与 `SHA256SUMS.txt`）。
 - **`app-v<APP_VER>-cn<CN_RES_VER>`**（或 `app-v<APP_VER>`）：客户端版本快照发布（含对应版本 Android APK 与 Windows `.msi` / 便携 `.zip`）。
 - **`app-latest`**（Prerelease 滚动标签）：固定文件名的最新完整内置 Diff 客户端直链源（`stellasora-cn-uncensor-android-diff-release.apk`、`stellasora-cn-uncensor-windows-diff-x64.msi`、`stellasora-cn-uncensor-windows-diff-x64-portable.zip`），供 README 下载 Widget 永久直达最新版本。
-- **`worker-and-latest`**（Prerelease 滚动标签）：专供 Cloudflare Worker 读取的零 CPU 预生成完整补丁源。
+- **`worker-and-latest`**（Prerelease 滚动标签）：专供 Cloudflare Worker 读取的零 CPU 预生成完整补丁源（其中的 `worker-manifest.json` 同时驱动 README 顶部动态版本状态 Widget，不受 `Latest` 标签切换影响）。
 
 ---
 
