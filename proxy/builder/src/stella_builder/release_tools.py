@@ -68,14 +68,34 @@ def compute_candidates_sha256(scan: ScanResult) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _worker_manifest_matches_target(
+    doc: dict[str, Any] | None,
+    cn_latest_res_ver: str,
+    intl_latest_res_ver: str,
+) -> bool:
+    if not is_worker_manifest_current(doc):
+        return False
+    assert isinstance(doc, dict)
+    cn_doc = doc.get("cn")
+    foreign_doc = doc.get("foreign")
+    if not isinstance(cn_doc, dict) or not isinstance(foreign_doc, dict):
+        return False
+    return (
+        str(cn_doc.get("latestResVer") or "") == str(cn_latest_res_ver)
+        and str(foreign_doc.get("latestResVer") or "") == str(intl_latest_res_ver)
+    )
+
+
 def evaluate_update(
     scan: ScanResult,
     prev_meta: dict[str, Any] | None = None,
     force: bool = False,
     prev_worker_manifest: dict[str, Any] | None = None,
     require_worker_schema: bool = False,
+    prev_r2_worker_manifest: dict[str, Any] | None = None,
+    require_r2_worker_schema: bool = False,
 ) -> dict[str, Any]:
-    """Compare a fresh CDN scan against previous `release-meta.json` and worker manifest schema."""
+    """Compare a fresh CDN scan against previous `release-meta.json` and worker manifest schemas."""
     cn_game_ver = scan.cn_snapshot.latest_manifest.game_ver or scan.cn_snapshot.base_manifest.game_ver
     cn_base_res_ver = scan.cn_snapshot.base_manifest.res_ver
     cn_latest_res_ver = scan.cn_snapshot.latest_manifest.res_ver
@@ -111,8 +131,15 @@ def evaluate_update(
             if cur_val != prev_val:
                 changed_fields.append(field_name)
 
-    if require_worker_schema and not is_worker_manifest_current(prev_worker_manifest):
+    if require_worker_schema and not _worker_manifest_matches_target(
+        prev_worker_manifest, cn_latest_res_ver, intl_latest_res_ver
+    ):
         changed_fields.append("worker_manifest_format")
+
+    if require_r2_worker_schema and not _worker_manifest_matches_target(
+        prev_r2_worker_manifest, cn_latest_res_ver, intl_latest_res_ver
+    ):
+        changed_fields.append("r2_worker_manifest_format")
 
     if force:
         needs_update = True

@@ -11,13 +11,13 @@
 <div align="center">
 
 <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases">
-  <img alt="Supported Game Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest.json&query=%24.cn.gameVersion&prefix=v&label=%E6%B8%B8%E6%88%8F%E7%89%88%E6%9C%AC%20%7C%20Game&style=for-the-badge&color=5865F2&labelColor=1E293B" />
+  <img alt="Supported Game Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest-v2.json&query=%24.cn.gameVersion&prefix=v&label=%E6%B8%B8%E6%88%8F%E7%89%88%E6%9C%AC%20%7C%20Game&style=for-the-badge&color=5865F2&labelColor=1E293B" />
 </a>
 <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases">
-  <img alt="CN Latest Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest.json&query=%24.cn.latestResVer&label=%E5%9B%BD%E6%9C%8D%E8%B5%84%E6%BA%90%20%7C%20CN%20Res&style=for-the-badge&color=16A34A&labelColor=1E293B" />
+  <img alt="CN Latest Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest-v2.json&query=%24.cn.latestResVer&label=%E5%9B%BD%E6%9C%8D%E8%B5%84%E6%BA%90%20%7C%20CN%20Res&style=for-the-badge&color=16A34A&labelColor=1E293B" />
 </a>
 <a href="https://github.com/undefined-ux/stellasora-cn-uncensor/releases">
-  <img alt="INTL Reference Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest.json&query=%24.foreign.latestResVer&label=%E5%9B%BD%E9%99%85%E6%9C%8D%E5%9F%BA%E5%87%86%20%7C%20INTL%20Res&style=for-the-badge&color=0EA5E9&labelColor=1E293B" />
+  <img alt="INTL Reference Res Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fundefined-ux%2Fstellasora-cn-uncensor%2Freleases%2Fdownload%2Fworker-and-latest%2Fworker-manifest-v2.json&query=%24.foreign.latestResVer&label=%E5%9B%BD%E9%99%85%E6%9C%8D%E5%9F%BA%E5%87%86%20%7C%20INTL%20Res&style=for-the-badge&color=0EA5E9&labelColor=1E293B" />
 </a>
 
 </div>

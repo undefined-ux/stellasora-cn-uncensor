@@ -159,6 +159,8 @@ def test_evaluate_update_detects_first_unchanged_and_changes(tmp_path: Path) -> 
 
     current_worker = {
         "schema": 2,
+        "cn": {"latestResVer": r1["cn"]["latest_res_ver"]},
+        "foreign": {"latestResVer": r1["foreign"]["latest_res_ver"]},
         "metaFile": {"r2Key": "meta/a--and.html", "flatName": "meta--a--and.html"},
         "manifests": ["ss_and.mani"],
         "manifestFiles": {"ss_and.mani": {"r2Key": "manifests/b--ss_and.mani", "flatName": "manifest--b--ss_and.mani"}},
@@ -179,6 +181,30 @@ def test_evaluate_update_detects_first_unchanged_and_changes(tmp_path: Path) -> 
     )
     assert r_worker_ok["needs_update"] is False
     assert r_worker_ok["reason"] == "up_to_date"
+
+    # 6b. GitHub migrated to v2, but configured R2 is still missing/legacy -> triggers rebuild to catch up R2
+    r_r2_lag = evaluate_update(
+        scan1,
+        prev_meta=prev_meta,
+        prev_worker_manifest=current_worker,
+        require_worker_schema=True,
+        prev_r2_worker_manifest=None,
+        require_r2_worker_schema=True,
+    )
+    assert r_r2_lag["needs_update"] is True
+    assert r_r2_lag["changed_fields"] == ["r2_worker_manifest_format"]
+    assert r_r2_lag["tag"] == r1["tag"]
+
+    r_both_ok = evaluate_update(
+        scan1,
+        prev_meta=prev_meta,
+        prev_worker_manifest=current_worker,
+        require_worker_schema=True,
+        prev_r2_worker_manifest=current_worker,
+        require_r2_worker_schema=True,
+    )
+    assert r_both_ok["needs_update"] is False
+    assert r_both_ok["reason"] == "up_to_date"
 
     # 7. GitHub Actions $GITHUB_OUTPUT writer
     gh_out = tmp_path / "github_output.txt"

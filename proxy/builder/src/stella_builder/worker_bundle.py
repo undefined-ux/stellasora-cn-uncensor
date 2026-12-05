@@ -16,6 +16,8 @@ from .verifier import VerificationError
 PATCH_ASSET_RE = re.compile(r"^p_(\d+)_([undUND])\.(.+)$")
 PATCH_NEW_ASSET_RE = re.compile(r"^p_(\d+)_[nN]\.(.+)$")
 WORKER_MANIFEST_SCHEMA = 2
+WORKER_MANIFEST_FILENAME = "worker-manifest-v2.json"
+LEGACY_WORKER_MANIFEST_FILENAME = "worker-manifest.json"
 FOLDER_INDEX_SHARDS = 32
 
 
@@ -476,7 +478,7 @@ def export_worker_bundle(
         "manifestFiles": manifest_files,
         "routes": worker_routes,
     }
-    manifest_json_path = plat_dir / "worker-manifest.json"
+    manifest_json_path = plat_dir / WORKER_MANIFEST_FILENAME
     manifest_json_path.write_text(
         json.dumps(worker_manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -484,14 +486,14 @@ def export_worker_bundle(
     )
 
     # 6. Also emit an immutable flat-filename directory (`<out_dir>/<plat>-flat/`) for zero-R2 GitHub Release hosting:
-    #    - worker-manifest.json (single atomic cutover pointer, uploaded last)
+    #    - worker-manifest-v2.json (dedicated v2 atomic cutover pointer, leaving legacy v1 worker-manifest.json intact)
     #    - meta--<h12>--<plat>.html
     #    - manifest--<h12>--<manifest_name>
     #    - cn-folders--<rev>--00.json .. cn-folders--<rev>--1f.json
     #    - asset--<h12>--<asset_name>.unity3d
     flat_dir = out_dir / f"{platform}-flat"
     flat_dir.mkdir(parents=True, exist_ok=True)
-    _link_or_copy(manifest_json_path, flat_dir / "worker-manifest.json")
+    _link_or_copy(manifest_json_path, flat_dir / WORKER_MANIFEST_FILENAME)
     _link_or_copy(meta_out_path, flat_dir / meta_flat_name)
     for m_name, m_ref in manifest_files.items():
         _link_or_copy(plat_dir / m_ref["r2Key"], flat_dir / m_ref["flatName"])
@@ -506,6 +508,7 @@ def export_worker_bundle(
         "flat_dir": str(flat_dir),
         "meta_path": str(meta_out_path),
         "manifest_json": str(manifest_json_path),
+        "manifest_filename": WORKER_MANIFEST_FILENAME,
         "total_full_assets": len(worker_routes),
         "total_full_bytes": total_full_bytes,
         "prerendered_manifests": len(rendered_manifests),

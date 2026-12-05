@@ -8,6 +8,7 @@ from stella_builder.cdn import REGIONS, IndexedFile, RegionSnapshot, decode_cdn_
 from stella_builder.manifest import ManifestEntry, ParsedManifest, ResolvedAssetState, parse_manifest
 from stella_builder.worker_bundle import (
     FOLDER_INDEX_SHARDS,
+    WORKER_MANIFEST_FILENAME,
     WORKER_MANIFEST_SCHEMA,
     export_worker_bundle,
     extract_worker_manifest_assets,
@@ -142,7 +143,8 @@ def test_export_worker_bundle_prerenders_meta_manifests_and_full_assets(tmp_path
     assert res["prerendered_manifests"] == 2
 
     plat_dir = out_dir / "and"
-    wm = json.loads((plat_dir / "worker-manifest.json").read_text(encoding="utf-8"))
+    wm = json.loads((plat_dir / WORKER_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert not (plat_dir / "worker-manifest.json").exists()
     assert wm["schema"] == WORKER_MANIFEST_SCHEMA
     assert wm["mode"] == "prerendered-full"
     assert is_worker_manifest_current(wm) is True
@@ -178,7 +180,8 @@ def test_export_worker_bundle_prerenders_meta_manifests_and_full_assets(tmp_path
     assert (plat_dir / icon_ref["r2Key"]).read_bytes() == new_icon_payload
 
     flat_dir = out_dir / "and-flat"
-    assert (flat_dir / "worker-manifest.json").is_file()
+    assert (flat_dir / WORKER_MANIFEST_FILENAME).is_file()
+    assert not (flat_dir / "worker-manifest.json").exists()
     assert (flat_dir / meta_ref["flatName"]).read_bytes() == meta_bytes
     assert (flat_dir / main_ref["flatName"]).read_text(encoding="utf-8") == rewritten_main
     assert (flat_dir / icon_ref["flatName"]).read_bytes() == new_icon_payload

@@ -88,12 +88,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--prev-worker-manifest",
         type=Path,
         default=None,
-        help="Path to current live worker-manifest.json to check format/schema upgrades.",
+        help="Path to current live GitHub worker-manifest-v2.json to check format/version sync.",
     )
     pc.add_argument(
         "--require-worker-schema",
         action="store_true",
-        help="Require live worker-manifest.json to match current immutable sharded schema.",
+        help="Require live GitHub worker-manifest-v2.json to match current immutable sharded schema & CDN version.",
+    )
+    pc.add_argument(
+        "--prev-r2-worker-manifest",
+        type=Path,
+        default=None,
+        help="Path to current live R2 worker-manifest-v2.json to check format/version sync.",
+    )
+    pc.add_argument(
+        "--require-r2-worker-schema",
+        action="store_true",
+        help="Require live R2 worker-manifest-v2.json to match current immutable sharded schema & CDN version.",
     )
     pc.add_argument("--force", action="store_true", help="Force needs_update=true regardless of previous release.")
     pc.add_argument("--out-json", type=Path, default=None, help="Optional JSON path to save update-check result.")
@@ -232,12 +243,20 @@ def main(argv: list[str] | None = None) -> int:
                 prev_worker_manifest = json.loads(args.prev_worker_manifest.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 prev_worker_manifest = None
+        prev_r2_worker_manifest = None
+        if args.prev_r2_worker_manifest and args.prev_r2_worker_manifest.is_file():
+            try:
+                prev_r2_worker_manifest = json.loads(args.prev_r2_worker_manifest.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                prev_r2_worker_manifest = None
         result = evaluate_update(
             scan,
             prev_meta=prev_meta,
             force=args.force,
             prev_worker_manifest=prev_worker_manifest,
             require_worker_schema=args.require_worker_schema,
+            prev_r2_worker_manifest=prev_r2_worker_manifest,
+            require_r2_worker_schema=args.require_r2_worker_schema,
         )
         if args.out_json:
             args.out_json.parent.mkdir(parents=True, exist_ok=True)

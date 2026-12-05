@@ -210,7 +210,7 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
       const urlStr = typeof input === "string" ? input : input.url;
       fetchedUrls.push(urlStr);
       const parsedUrl = new URL(urlStr);
-      if (parsedUrl.pathname.endsWith("/worker-manifest.json")) {
+      if (parsedUrl.pathname.endsWith("/worker-manifest-v2.json")) {
         return Response.json(workerManifest);
       }
       if (parsedUrl.pathname.endsWith(`/meta--${metaMd5.slice(0, 12)}--and.html`)) {
@@ -438,7 +438,7 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
         throw new Error("R2 transient outage");
       },
       async get(key) {
-        if (key.endsWith("worker-manifest.json")) {
+        if (key.endsWith("worker-manifest-v2.json") || key.endsWith("worker-manifest.json")) {
           return {
             size: 3,
             async json() {
@@ -455,7 +455,7 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
       const urlStr = typeof input === "string" ? input : input.url;
       const parsed = new URL(urlStr);
       const leaf = parsed.pathname.split("/").pop();
-      if (leaf === "worker-manifest.json") {
+      if (leaf === "worker-manifest-v2.json") {
         return Response.json(liveManifest);
       }
       if (leaf === `cn-folders--${rev}--${shardHex}.json`) {
@@ -515,6 +515,109 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
       assert.equal(await rNew.text(), "NEW_V2_BUNDLE");
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handles transient manifest 404 cutover windows without poisoning cache or downgrading v2 to legacy v1", async () => {
+    resetCachesForTest();
+    const v2Md5 = "cccccccccccccccccccccccccccccccc";
+    const v1Md5 = "dddddddddddddddddddddddddddddddd";
+    const v2Bytes = new TextEncoder().encode("IMMUTABLE_V2_DATA");
+    const v1Bytes = new TextEncoder().encode("LEGACY_V1_DATA");
+
+    const v2Manifest = {
+      schema: 2,
+      mode: "prerendered-full",
+      platform: "and",
+      built_at_utc: "2026-12-05T07:00:00Z",
+      cn: { gameVersion: "2.2.0", baseResVer: "1", latestResVer: "14", patchCount: 14, totalManifestAssets: 1 },
+      foreign: { region: "intl", gameVersion: "2.2.0", baseResVer: "1", latestResVer: "12", patchCount: 12, totalManifestAssets: 1 },
+      summary: { totalFullAssets: 1, totalFullBytes: v2Bytes.byteLength, prerenderedManifests: 0, metaIndexBytes: 0 },
+      manifests: [],
+      routes: {
+        "icon-0.unity3d": {
+          r2Key: `data/full/${v2Md5.slice(0, 12)}--icon-0.unity3d`,
+          flatName: `asset--${v2Md5.slice(0, 12)}--icon-0.unity3d`,
+          md5: v2Md5,
+          size: v2Bytes.byteLength,
+        },
+      },
+    };
+    const v1Manifest = {
+      schema: 1,
+      mode: "prerendered-full",
+      platform: "and",
+      built_at_utc: "2026-12-04T09:00:00Z",
+      cn: { gameVersion: "2.2.0", baseResVer: "1", latestResVer: "14", patchCount: 14, totalManifestAssets: 1 },
+      foreign: { region: "intl", gameVersion: "2.2.0", baseResVer: "1", latestResVer: "12", patchCount: 12, totalManifestAssets: 1 },
+      summary: { totalFullAssets: 1, totalFullBytes: v1Bytes.byteLength, prerenderedManifests: 0, metaIndexBytes: 0 },
+      manifests: [],
+      routes: {
+        "icon-0.unity3d": {
+          r2Key: "data/full/icon-0.unity3d",
+          md5: v1Md5,
+          size: v1Bytes.byteLength,
+        },
+      },
+    };
+
+    let v2Available = false;
+    let v1Available = false;
+
+    const originalFetch = globalThis.fetch;
+    const originalNow = Date.now;
+    let fakeNow = 1_700_000_000_000;
+    Date.now = () => fakeNow;
+
+    globalThis.fetch = async (input) => {
+      const urlStr = typeof input === "string" ? input : input.url;
+      const leaf = new URL(urlStr).pathname.split("/").pop();
+      if (leaf === "worker-manifest-v2.json") {
+        return v2Available ? Response.json(v2Manifest) : new Response("not found", { status: 404 });
+      }
+      if (leaf === "worker-manifest.json") {
+        return v1Available ? Response.json(v1Manifest) : new Response("not found", { status: 404 });
+      }
+      if (leaf === `asset--${v2Md5.slice(0, 12)}--icon-0.unity3d`) {
+        return new Response(v2Bytes, { status: 200, headers: { "Content-Length": String(v2Bytes.byteLength) } });
+      }
+      if (leaf === "icon-0.unity3d") {
+        return new Response(v1Bytes, { status: 200, headers: { "Content-Length": String(v1Bytes.byteLength) } });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    try {
+      const env = {
+        ASSETS_BASE_URL: "https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/worker-{platform}-latest",
+        PASSTHROUGH_MODE: "redirect",
+        CACHE_TTL_SECONDS: "120",
+      };
+
+      // 1. Cold start during transient 404 cutover window -> does NOT poison cache
+      const rColdMiss = await handleRequest(new Request("https://router.example/and/icon-0.unity3d"), env);
+      assert.equal(rColdMiss.status, 302);
+
+      // 2. Origin recovers 1 second later -> next request IMMEDIATELY loads v2 manifest without waiting 120s!
+      v2Available = true;
+      v1Available = true;
+      fakeNow += 1_000;
+      const rRecovered = await handleRequest(new Request("https://router.example/and/icon-0.unity3d"), env);
+      assert.equal(rRecovered.status, 200);
+      assert.equal(rRecovered.headers.get("ETag"), `"${v2Md5}"`);
+      assert.equal(await rRecovered.text(), "IMMUTABLE_V2_DATA");
+
+      // 3. TTL expires while worker-manifest-v2.json is briefly 404 during --clobber (while legacy v1 is 200):
+      //    Worker MUST keep serving cached v2 (stale-while-error), NEVER downgrade to v1 or drop to 302!
+      v2Available = false;
+      fakeNow += 121_000;
+      const rStaleV2 = await handleRequest(new Request("https://router.example/and/icon-0.unity3d"), env);
+      assert.equal(rStaleV2.status, 200);
+      assert.equal(rStaleV2.headers.get("ETag"), `"${v2Md5}"`);
+      assert.equal(await rStaleV2.text(), "IMMUTABLE_V2_DATA");
+    } finally {
+      globalThis.fetch = originalFetch;
+      Date.now = originalNow;
     }
   });
 });

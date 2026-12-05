@@ -102,10 +102,13 @@ export interface WorkerManifest {
 
 const DEFAULT_CN_BASE = "https://nova-static.yostar.cn";
 const DEFAULT_GITHUB_REPO = "undefined-ux/stellasora-cn-uncensor";
+const V2_MANIFEST_FILENAME = "worker-manifest-v2.json";
+const LEGACY_MANIFEST_FILENAME = "worker-manifest.json";
 const SUPPORTED_PLATFORMS = new Set(["and", "win", "ios"]);
 const FOLDER_HASH_RE = /^[0-9a-f]{32}$/;
 const PATCH_NEW_ASSET_RE = /^p_(\d+)_[nN]\.(.+)$/;
 const BYTE_WINDOW_MS = 60_000;
+const STALE_RETRY_TTL_MS = 5_000;
 const DEFAULT_COOLDOWN_SECONDS = 180;
 const DEFAULT_WINDOW_MAX_ORIGIN_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB / 60s per isolate
 const DEFAULT_MAX_CONCURRENT_ORIGIN = 64;
@@ -115,10 +118,11 @@ interface CachedManifest {
   manifestSet: Set<string>;
   source: string;
   loadedAt: number;
+  expiresAt: number;
 }
 
 interface CachedFolderShard {
-  doc: FolderShardDoc | null;
+  doc: FolderShardDoc;
   loadedAt: number;
 }
 
@@ -322,69 +326,108 @@ async function checkCircuitBreaker(
   return null;
 }
 
-async function loadWorkerManifest(env: Env, platform: string): Promise<CachedManifest> {
-  const now = Date.now();
-  const ttlMs = getCacheTtlMs(env);
-  const cached = manifestCache.get(platform);
-  if (cached && now - cached.loadedAt < ttlMs) {
-    return cached;
-  }
-
+async function tryFetchManifestFile(
+  env: Env,
+  platform: string,
+  assetsBase: string | null,
+  filename: string,
+): Promise<{ doc: WorkerManifest; source: string } | null> {
   if (env.PATCH_BUCKET) {
-    const key = `${getPlatformPrefix(env, platform)}/worker-manifest.json`;
+    const key = `${getPlatformPrefix(env, platform)}/${filename}`;
     try {
       const obj = await env.PATCH_BUCKET.get(key);
       if (obj) {
         const doc = (await obj.json()) as WorkerManifest;
-        pruneStaleFolderShards(platform, doc.folderIndex?.rev || doc.built_at_utc || "");
-        const entry: CachedManifest = {
-          doc,
-          manifestSet: new Set(doc.manifests ?? []),
-          source: `r2://${key}`,
-          loadedAt: now,
-        };
-        manifestCache.set(platform, entry);
-        return entry;
+        return { doc, source: `r2://${key}` };
       }
     } catch {
       // Fall back to GitHub Release origin if R2 read/parse fails
     }
   }
 
-  const assetsBase = getAssetsBaseUrl(env, platform);
   if (assetsBase) {
-    const manifestUrl = `${assetsBase}/worker-manifest.json`;
+    const manifestUrl = `${assetsBase}/${filename}`;
     try {
       const resp = await fetch(manifestUrl, {
         headers: { "User-Agent": "stellasora-cf-router/2.2" },
         redirect: "follow",
-        cf: { cacheEverything: true, cacheTtl: 60 },
+        cf: {
+          cacheEverything: true,
+          cacheTtlByStatus: { "200-299": 60, "400-599": 0 },
+        },
       } as RequestInit);
       if (resp.ok) {
         const doc = (await resp.json()) as WorkerManifest;
-        pruneStaleFolderShards(platform, doc.folderIndex?.rev || doc.built_at_utc || "");
-        const entry: CachedManifest = {
-          doc,
-          manifestSet: new Set(doc.manifests ?? []),
-          source: manifestUrl,
-          loadedAt: now,
-        };
-        manifestCache.set(platform, entry);
-        return entry;
+        return { doc, source: manifestUrl };
       }
     } catch {
       // Fall through cleanly
     }
   }
 
-  const empty: CachedManifest = {
+  return null;
+}
+
+async function loadWorkerManifest(env: Env, platform: string): Promise<CachedManifest> {
+  const now = Date.now();
+  const ttlMs = getCacheTtlMs(env);
+  const cached = manifestCache.get(platform);
+  if (cached && cached.doc !== null && now < cached.expiresAt) {
+    return cached;
+  }
+
+  const assetsBase = getAssetsBaseUrl(env, platform);
+
+  // 1. Prefer dedicated schema v2 manifest (`worker-manifest-v2.json`)
+  let fetched = await tryFetchManifestFile(env, platform, assetsBase, V2_MANIFEST_FILENAME);
+
+  // 2. If v2 manifest is transiently unavailable (e.g. during GitHub --clobber cutover) and we already
+  //    hold a known-good v2 manifest, keep serving it (stale-while-error) instead of downgrading to v1.
+  if (!fetched && cached && cached.doc !== null && (cached.doc.schema ?? 1) >= 2) {
+    const retained: CachedManifest = {
+      ...cached,
+      expiresAt: now + Math.min(ttlMs, STALE_RETRY_TTL_MS),
+    };
+    manifestCache.set(platform, retained);
+    return retained;
+  }
+
+  // 3. Fall back to legacy v1 `worker-manifest.json` when v2 has not been published yet
+  if (!fetched) {
+    fetched = await tryFetchManifestFile(env, platform, assetsBase, LEGACY_MANIFEST_FILENAME);
+  }
+
+  if (fetched) {
+    pruneStaleFolderShards(platform, fetched.doc.folderIndex?.rev || fetched.doc.built_at_utc || "");
+    const entry: CachedManifest = {
+      doc: fetched.doc,
+      manifestSet: new Set(fetched.doc.manifests ?? []),
+      source: fetched.source,
+      loadedAt: now,
+      expiresAt: now + ttlMs,
+    };
+    manifestCache.set(platform, entry);
+    return entry;
+  }
+
+  // 4. Preserve last known-good manifest on transient refresh failure with short retry backoff
+  if (cached && cached.doc !== null) {
+    const retained: CachedManifest = {
+      ...cached,
+      expiresAt: now + Math.min(ttlMs, STALE_RETRY_TTL_MS),
+    };
+    manifestCache.set(platform, retained);
+    return retained;
+  }
+
+  // 5. Cold-start miss: do not poison the cache so the next request retries immediately once origin recovers
+  return {
     doc: null,
     manifestSet: new Set(),
     source: assetsBase ? `pending:${assetsBase}` : "none",
     loadedAt: now,
+    expiresAt: 0,
   };
-  manifestCache.set(platform, empty);
-  return empty;
 }
 
 async function resolveCnFolder(
@@ -402,12 +445,11 @@ async function resolveCnFolder(
   const versionTag = fi.rev || manifest?.built_at_utc || "";
   const cacheKey = `${platform}:${versionTag}:${shardHex}`;
   const now = Date.now();
-  const ttlMs = getCacheTtlMs(env);
 
   const cached = folderShardCache.get(cacheKey);
-  if (cached && (cached.doc !== null || now - cached.loadedAt < ttlMs)) {
-    const idx = cached.doc?.files?.[filename];
-    return idx !== undefined ? cached.doc?.folders?.[idx] ?? null : null;
+  if (cached) {
+    const idx = cached.doc.files?.[filename];
+    return idx !== undefined ? cached.doc.folders?.[idx] ?? null : null;
   }
 
   const flatPrefix = fi.flatPrefix || "cn-folders-";
@@ -432,11 +474,15 @@ async function resolveCnFolder(
     if (assetsBase) {
       const baseShardUrl = `${assetsBase}/${encodeURIComponent(shardFile)}`;
       const shardUrl = fi.rev ? baseShardUrl : withCacheVersion(baseShardUrl, versionTag);
+      const okTtl = fi.rev ? 86400 : versionTag ? 3600 : 60;
       try {
         const resp = await fetch(shardUrl, {
           headers: { "User-Agent": "stellasora-cf-router/2.2" },
           redirect: "follow",
-          cf: { cacheEverything: true, cacheTtl: fi.rev ? 86400 : versionTag ? 3600 : 60 },
+          cf: {
+            cacheEverything: true,
+            cacheTtlByStatus: { "200-299": okTtl, "400-599": 0 },
+          },
         } as RequestInit);
         if (resp.ok) {
           shardDoc = (await resp.json()) as FolderShardDoc;
@@ -447,7 +493,9 @@ async function resolveCnFolder(
     }
   }
 
-  folderShardCache.set(cacheKey, { doc: shardDoc, loadedAt: now });
+  if (shardDoc) {
+    folderShardCache.set(cacheKey, { doc: shardDoc, loadedAt: now });
+  }
   const idx = shardDoc?.files?.[filename];
   return idx !== undefined ? shardDoc?.folders?.[idx] ?? null : null;
 }
@@ -641,7 +689,12 @@ async function serveRemoteAsset(
       method: request.method,
       headers: reqHeaders,
       redirect: "follow",
-      cf: rangeHeader ? undefined : { cacheEverything: true, cacheTtl: edgeCacheTtl },
+      cf: rangeHeader
+        ? undefined
+        : {
+            cacheEverything: true,
+            cacheTtlByStatus: { "200-299": edgeCacheTtl, "400-599": 0 },
+          },
     } as RequestInit);
 
     if (!upstream.ok && upstream.status !== 206) {
