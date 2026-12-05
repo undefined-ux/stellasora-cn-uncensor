@@ -4,6 +4,12 @@ on:
   schedule:
     # Check CN & International Android CDN manifests every 6 hours (UTC)
     - cron: "0 */6 * * *"
+  push:
+    branches: [master, main]
+    paths:
+      - "proxy/builder/src/stella_builder/worker_bundle.py"
+      - "proxy/cf-worker/src/**"
+      - ".github/workflows/update-android-patches.yml"
   workflow_dispatch:
     inputs:
       force_rebuild:
@@ -65,7 +71,7 @@ jobs:
         working-directory: proxy/builder
         run: uv sync --python 3.12
 
-      - name: Fetch previous Android patch release metadata
+      - name: Fetch previous Android patch release & Worker origin metadata
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -75,6 +81,13 @@ jobs:
             gh release download "$PREV_TAG" --pattern "release-meta.json" --output /tmp/prev-release-meta.json || rm -f /tmp/prev-release-meta.json
           else
             echo "No previous patch-and-* release found."
+          fi
+
+          if gh release view "worker-and-latest" >/dev/null 2>&1; then
+            echo "Fetching live worker-manifest.json from worker-and-latest..."
+            gh release download "worker-and-latest" --pattern "worker-manifest.json" --output /tmp/prev-worker-manifest.json || rm -f /tmp/prev-worker-manifest.json
+          else
+            echo "No worker-and-latest release found yet."
           fi
 
       - name: Scan CN & INTL Android manifests for updates
@@ -87,9 +100,13 @@ jobs:
             --cache-dir .cache/stella-builder
             --out-json /tmp/update-check.json
             --github-output "$GITHUB_OUTPUT"
+            --require-worker-schema
           )
           if [ -f /tmp/prev-release-meta.json ]; then
             ARGS+=(--prev-meta /tmp/prev-release-meta.json)
+          fi
+          if [ -f /tmp/prev-worker-manifest.json ]; then
+            ARGS+=(--prev-worker-manifest /tmp/prev-worker-manifest.json)
           fi
           if [ "${{ inputs.force_rebuild }}" = "true" ]; then
             ARGS+=(--force)
@@ -195,31 +212,66 @@ jobs:
               --latest=false
           fi
 
-          # 1. Upload full .unity3d bundles, manifests, and meta first
+          # 0. Snapshot current live worker-manifest.json (generation N-1) so its immutable assets are retained during cutover
+          rm -f /tmp/prev-gh-worker-manifest.json
+          gh release download "$WORKER_TAG" --pattern "worker-manifest.json" --output /tmp/prev-gh-worker-manifest.json || rm -f /tmp/prev-gh-worker-manifest.json
+
+          EXISTING_BEFORE=$(gh release view "$WORKER_TAG" --json assets --jq '.assets[].name')
+
+          # 1. Upload only new immutable content-addressed assets first (never overwrites N-1 assets)
           shopt -s nullglob
           PRE_FILES=()
           for f in "$FLAT_DIR"/*; do
-            if [ "$(basename "$f")" != "worker-manifest.json" ]; then
+            fname="$(basename "$f")"
+            if [ "$fname" = "worker-manifest.json" ]; then
+              continue
+            fi
+            if ! printf '%s\n' "$EXISTING_BEFORE" | grep -Fxq "$fname"; then
               PRE_FILES+=("$f")
             fi
           done
           if [ "${#PRE_FILES[@]}" -gt 0 ]; then
-            gh release upload "$WORKER_TAG" "${PRE_FILES[@]}" --clobber
+            echo "Uploading ${#PRE_FILES[@]} new immutable worker origin assets..."
+            gh release upload "$WORKER_TAG" "${PRE_FILES[@]}"
+          else
+            echo "All immutable worker origin assets already exist on $WORKER_TAG."
           fi
 
-          # 2. Upload worker-manifest.json last for clean cutover
+          # 2. Upload worker-manifest.json last for atomic cutover
           gh release upload "$WORKER_TAG" "$FLAT_DIR/worker-manifest.json" --clobber
           gh release edit "$WORKER_TAG" --notes "$NOTES" --prerelease --latest=false
 
-          # 3. Prune stale assets that are no longer in the current build
-          EXISTING_ASSETS=$(gh release view "$WORKER_TAG" --json assets --jq '.assets[].name')
+          # 3. Prune obsolete assets (generation N-2 and older), retaining both current (N) and previous (N-1) manifests
+          (
+            cd proxy/builder
+            uv run python - <<'PY' > /tmp/keep-gh-assets.txt
+          import json
+          from pathlib import Path
+          from stella_builder.worker_bundle import extract_worker_manifest_assets
+
+          keep = {"worker-manifest.json"}
+          for path_str in ("dist/r2-site/and/worker-manifest.json", "/tmp/prev-gh-worker-manifest.json"):
+              p = Path(path_str)
+              if p.is_file():
+                  try:
+                      doc = json.loads(p.read_text(encoding="utf-8"))
+                      flat_names, _ = extract_worker_manifest_assets(doc)
+                      keep.update(flat_names)
+                  except Exception:
+                      pass
+          for name in sorted(keep):
+              print(name)
+          PY
+          )
+
+          EXISTING_AFTER=$(gh release view "$WORKER_TAG" --json assets --jq '.assets[].name')
           while IFS= read -r asset_name; do
             [ -z "$asset_name" ] && continue
-            if [ ! -f "$FLAT_DIR/$asset_name" ]; then
-              echo "Pruning obsolete worker origin asset: $asset_name"
+            if ! grep -Fxq "$asset_name" /tmp/keep-gh-assets.txt; then
+              echo "Pruning obsolete worker origin asset (older than N-1): $asset_name"
               gh release delete-asset "$WORKER_TAG" "$asset_name" --yes || true
             fi
-          done <<< "$EXISTING_ASSETS"
+          done <<< "$EXISTING_AFTER"
 
       - name: Sync pre-rendered full patch site to Cloudflare R2 (optional)
         env:
@@ -235,33 +287,73 @@ jobs:
           fi
           ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
           echo "Syncing pre-rendered full patch site to R2 bucket ${CF_R2_BUCKET}..."
-          # 1. Upload full .unity3d bundles first (before switching manifests/meta)
+
+          # 0. Snapshot previous R2 worker-manifest.json (generation N-1) for safe N-1 retention
+          rm -f /tmp/prev-r2-worker-manifest.json
+          aws s3 cp "s3://${CF_R2_BUCKET}/and/worker-manifest.json" /tmp/prev-r2-worker-manifest.json \
+            --endpoint-url "$ENDPOINT" --only-show-errors 2>/dev/null || rm -f /tmp/prev-r2-worker-manifest.json
+
+          # 1. Upload immutable full .unity3d bundles, manifests, folder shards & encrypted /meta first (never --delete yet)
           aws s3 sync proxy/builder/dist/r2-site/and/data/full "s3://${CF_R2_BUCKET}/and/data/full" \
             --endpoint-url "$ENDPOINT" \
             --only-show-errors
-          # 2. Upload pre-rewritten manifests & encrypted /meta/and.html
           aws s3 sync proxy/builder/dist/r2-site/and/manifests "s3://${CF_R2_BUCKET}/and/manifests" \
             --endpoint-url "$ENDPOINT" \
             --content-type "text/plain; charset=utf-8" \
             --only-show-errors
-          aws s3 cp proxy/builder/dist/r2-site/and/meta/and.html "s3://${CF_R2_BUCKET}/and/meta/and.html" \
+          aws s3 sync proxy/builder/dist/r2-site/and/folders "s3://${CF_R2_BUCKET}/and/folders" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "application/json; charset=utf-8" \
+            --only-show-errors
+          aws s3 sync proxy/builder/dist/r2-site/and/meta "s3://${CF_R2_BUCKET}/and/meta" \
             --endpoint-url "$ENDPOINT" \
             --content-type "application/octet-stream" \
-            --cache-control "public, max-age=60"
-          # 3. Publish tiny worker-manifest.json last for clean cutover
+            --cache-control "public, max-age=86400" \
+            --only-show-errors
+
+          # 2. Publish tiny worker-manifest.json last for atomic cutover
           aws s3 cp proxy/builder/dist/r2-site/and/worker-manifest.json "s3://${CF_R2_BUCKET}/and/worker-manifest.json" \
             --endpoint-url "$ENDPOINT" \
             --content-type "application/json; charset=utf-8" \
             --cache-control "public, max-age=60"
-          # 4. Prune obsolete files from previous versions
-          aws s3 sync proxy/builder/dist/r2-site/and/data/full "s3://${CF_R2_BUCKET}/and/data/full" \
-            --endpoint-url "$ENDPOINT" \
-            --delete \
-            --only-show-errors
-          aws s3 sync proxy/builder/dist/r2-site/and/manifests "s3://${CF_R2_BUCKET}/and/manifests" \
-            --endpoint-url "$ENDPOINT" \
-            --delete \
-            --only-show-errors
+
+          # 3. Prune only objects older than N-1 so isolates holding the previous manifest drain cleanly
+          (
+            cd proxy/builder
+            uv run python - <<'PY' > /tmp/keep-r2-keys.txt
+          import json
+          from pathlib import Path
+          from stella_builder.worker_bundle import extract_worker_manifest_assets
+
+          keep = {"and/worker-manifest.json"}
+          for path_str in ("dist/r2-site/and/worker-manifest.json", "/tmp/prev-r2-worker-manifest.json"):
+              p = Path(path_str)
+              if p.is_file():
+                  try:
+                      doc = json.loads(p.read_text(encoding="utf-8"))
+                      _, r2_keys = extract_worker_manifest_assets(doc)
+                      keep.update(f"and/{k.lstrip('/')}" for k in r2_keys)
+                  except Exception:
+                      pass
+          for key in sorted(keep):
+              print(key)
+          PY
+          )
+
+          for sub in data/full manifests folders meta; do
+            aws s3api list-objects-v2 \
+              --bucket "${CF_R2_BUCKET}" \
+              --prefix "and/${sub}/" \
+              --endpoint-url "$ENDPOINT" \
+              --query 'Contents[].Key' \
+              --output text | tr '\t' '\n' | while IFS= read -r obj_key; do
+                [ -z "$obj_key" ] || [ "$obj_key" = "None" ] && continue
+                if ! grep -Fxq "$obj_key" /tmp/keep-r2-keys.txt; then
+                  echo "Pruning obsolete R2 object (older than N-1): $obj_key"
+                  aws s3 rm "s3://${CF_R2_BUCKET}/${obj_key}" --endpoint-url "$ENDPOINT" --only-show-errors || true
+                fi
+              done
+          done
           echo "R2 sync completed."
 
       - name: Free CDN cache and R2 staging before packaging

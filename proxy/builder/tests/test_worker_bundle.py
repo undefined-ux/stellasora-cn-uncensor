@@ -6,7 +6,14 @@ from pathlib import Path
 
 from stella_builder.cdn import REGIONS, IndexedFile, RegionSnapshot, decode_cdn_index, encode_cdn_index
 from stella_builder.manifest import ManifestEntry, ParsedManifest, ResolvedAssetState, parse_manifest
-from stella_builder.worker_bundle import export_worker_bundle
+from stella_builder.worker_bundle import (
+    FOLDER_INDEX_SHARDS,
+    WORKER_MANIFEST_SCHEMA,
+    export_worker_bundle,
+    extract_worker_manifest_assets,
+    folder_index_shard,
+    is_worker_manifest_current,
+)
 
 
 def test_encode_decode_cdn_index_roundtrip() -> None:
@@ -135,27 +142,75 @@ def test_export_worker_bundle_prerenders_meta_manifests_and_full_assets(tmp_path
     assert res["prerendered_manifests"] == 2
 
     plat_dir = out_dir / "and"
-    rewritten_main = (plat_dir / "manifests" / "ss_and.mani").read_text(encoding="utf-8")
+    wm = json.loads((plat_dir / "worker-manifest.json").read_text(encoding="utf-8"))
+    assert wm["schema"] == WORKER_MANIFEST_SCHEMA
+    assert wm["mode"] == "prerendered-full"
+    assert is_worker_manifest_current(wm) is True
+
+    meta_ref = wm["metaFile"]
+    main_ref = wm["manifestFiles"]["ss_and.mani"]
+    patch_ref = wm["manifestFiles"]["p_1_m.ss_and.mani"]
+    icon_ref = wm["routes"]["icon-0.unity3d"]
+
+    rewritten_main = (plat_dir / main_ref["r2Key"]).read_text(encoding="utf-8")
     assert "$BIN_DIFF_PATCH_INFO:1|2611261959|1|180|0" in rewritten_main
     assert f"icon-0.unity3d|{new_icon_md5}|{len(new_icon_payload)}|9999|0" in rewritten_main
 
-    rewritten_patch = (plat_dir / "manifests" / "p_1_m.ss_and.mani").read_text(encoding="utf-8")
+    rewritten_patch = (plat_dir / patch_ref["r2Key"]).read_text(encoding="utf-8")
     assert "p_1_u.icon-0.unity3d" not in rewritten_patch
     assert "p_1_n.other.unity3d" in rewritten_patch
 
-    decoded_meta = decode_cdn_index((plat_dir / "meta" / "and.html").read_bytes(), REGIONS["cn"].index_key)
+    meta_bytes = (plat_dir / meta_ref["r2Key"]).read_bytes()
+    decoded_meta = decode_cdn_index(meta_bytes, REGIONS["cn"].index_key)
     assert decoded_meta["ss_and.mani"].checksum == hashlib.md5(rewritten_main.encode("utf-8")).hexdigest()
     assert decoded_meta["p_1_m.ss_and.mani"].checksum == hashlib.md5(rewritten_patch.encode("utf-8")).hexdigest()
     assert decoded_meta["icon-0.unity3d"].checksum == new_icon_md5
     assert decoded_meta["other.unity3d"].checksum == off_other_md5
 
-    wm = json.loads((plat_dir / "worker-manifest.json").read_text(encoding="utf-8"))
-    assert wm["mode"] == "prerendered-full"
-    assert wm["routes"]["icon-0.unity3d"]["r2Key"] == "data/full/icon-0.unity3d"
-    assert (plat_dir / "data" / "full" / "icon-0.unity3d").read_bytes() == new_icon_payload
+    assert wm["metaMd5"] == hashlib.md5(meta_bytes).hexdigest()
+    assert wm["manifestHashes"]["ss_and.mani"] == hashlib.md5(rewritten_main.encode("utf-8")).hexdigest()
+    assert wm["folderIndex"]["shards"] == FOLDER_INDEX_SHARDS
+    assert wm["folderIndex"]["hash"] == "fnv1a32"
+    assert wm["folderIndex"]["rev"] == res["folder_index_rev"]
+    assert wm["folderIndex"]["totalEntries"] == len(cn_index)
+    assert icon_ref["r2Key"] == f"data/full/{new_icon_md5[:12]}--icon-0.unity3d"
+    assert icon_ref["flatName"] == f"asset--{new_icon_md5[:12]}--icon-0.unity3d"
+    assert (plat_dir / icon_ref["r2Key"]).read_bytes() == new_icon_payload
 
     flat_dir = out_dir / "and-flat"
     assert (flat_dir / "worker-manifest.json").is_file()
-    assert (flat_dir / "meta--and.html").read_bytes() == (plat_dir / "meta" / "and.html").read_bytes()
-    assert (flat_dir / "manifest--ss_and.mani").read_text(encoding="utf-8") == rewritten_main
-    assert (flat_dir / "icon-0.unity3d").read_bytes() == new_icon_payload
+    assert (flat_dir / meta_ref["flatName"]).read_bytes() == meta_bytes
+    assert (flat_dir / main_ref["flatName"]).read_text(encoding="utf-8") == rewritten_main
+    assert (flat_dir / icon_ref["flatName"]).read_bytes() == new_icon_payload
+
+    # Verify sharded CN folder index lookup matches every entry in both R2 and flat layouts
+    flat_prefix = wm["folderIndex"]["flatPrefix"]
+    r2_prefix = wm["folderIndex"]["r2Prefix"]
+    for fname, idx_entry in cn_index.items():
+        shard_id = folder_index_shard(fname, FOLDER_INDEX_SHARDS)
+        shard_name = f"{flat_prefix}{shard_id:02x}.json"
+        r2_shard = json.loads((plat_dir / r2_prefix / shard_name).read_text(encoding="utf-8"))
+        flat_shard = json.loads((flat_dir / shard_name).read_text(encoding="utf-8"))
+        assert r2_shard == flat_shard
+        folder_idx = r2_shard["files"][fname]
+        assert r2_shard["folders"][folder_idx] == idx_entry.folder
+
+    # Verify N-1 retention helper captures every emitted immutable file in both layouts
+    keep_flat, keep_r2 = extract_worker_manifest_assets(wm)
+    assert meta_ref["flatName"] in keep_flat
+    assert main_ref["flatName"] in keep_flat
+    assert icon_ref["flatName"] in keep_flat
+    assert f"{flat_prefix}00.json" in keep_flat
+    assert meta_ref["r2Key"] in keep_r2
+    assert main_ref["r2Key"] in keep_r2
+    assert icon_ref["r2Key"] in keep_r2
+    assert f"{r2_prefix}/{flat_prefix}00.json" in keep_r2
+
+    # Legacy schema v1 manifest without folderIndex/metaFile must fail current-schema check
+    legacy_v1 = {"schema": 1, "platform": "and", "manifests": ["ss_and.mani"], "routes": {"icon-0.unity3d": {"r2Key": "data/full/icon-0.unity3d"}}}
+    assert is_worker_manifest_current(legacy_v1) is False
+    legacy_flat, legacy_r2 = extract_worker_manifest_assets(legacy_v1)
+    assert "meta--and.html" in legacy_flat
+    assert "manifest--ss_and.mani" in legacy_flat
+    assert "icon-0.unity3d" in legacy_flat
+    assert "data/full/icon-0.unity3d" in legacy_r2

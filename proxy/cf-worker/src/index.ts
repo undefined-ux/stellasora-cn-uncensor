@@ -35,10 +35,32 @@ export interface Env {
   DISABLE_RELEASE_PROXY?: string; // "true" to disable /_router/download/*
 }
 
-export interface WorkerRouteEntry {
+export interface WorkerFileRef {
   r2Key: string;
+  flatName?: string;
   md5: string;
   size: number;
+}
+
+export interface WorkerRouteEntry {
+  r2Key: string;
+  flatName?: string;
+  md5: string;
+  size: number;
+}
+
+export interface FolderIndexMeta {
+  shards: number;
+  hash: string;
+  rev?: string;
+  totalEntries: number;
+  r2Prefix?: string;
+  flatPrefix?: string;
+}
+
+export interface FolderShardDoc {
+  folders: string[];
+  files: Record<string, number>;
 }
 
 export interface WorkerManifest {
@@ -46,6 +68,8 @@ export interface WorkerManifest {
   mode: string;
   platform: string;
   built_at_utc: string;
+  metaMd5?: string;
+  metaFile?: WorkerFileRef;
   cn: {
     gameVersion: string;
     baseResVer: string;
@@ -66,8 +90,13 @@ export interface WorkerManifest {
     totalFullBytes: number;
     prerenderedManifests: number;
     metaIndexBytes: number;
+    folderIndexShards?: number;
+    folderIndexEntries?: number;
   };
+  folderIndex?: FolderIndexMeta;
   manifests: string[];
+  manifestHashes?: Record<string, string>;
+  manifestFiles?: Record<string, WorkerFileRef>;
   routes: Record<string, WorkerRouteEntry>;
 }
 
@@ -88,6 +117,11 @@ interface CachedManifest {
   loadedAt: number;
 }
 
+interface CachedFolderShard {
+  doc: FolderShardDoc | null;
+  loadedAt: number;
+}
+
 interface IsolateFuseState {
   windowStartMs: number;
   windowOriginBytes: number;
@@ -96,7 +130,10 @@ interface IsolateFuseState {
   inFlightOrigin: number;
 }
 
+const utf8Encoder = new TextEncoder();
 const manifestCache = new Map<string, CachedManifest>();
+const folderShardCache = new Map<string, CachedFolderShard>();
+const manifestVersionByPlatform = new Map<string, string>();
 const fuseState: IsolateFuseState = {
   windowStartMs: 0,
   windowOriginBytes: 0,
@@ -104,6 +141,37 @@ const fuseState: IsolateFuseState = {
   tripReason: null,
   inFlightOrigin: 0,
 };
+
+export function folderIndexShard(filename: string, shardCount: number): number {
+  const bytes = utf8Encoder.encode(filename);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) % shardCount;
+}
+
+function withCacheVersion(url: string, version: string | undefined): string {
+  if (!version) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}v=${encodeURIComponent(version)}`;
+}
+
+function pruneStaleFolderShards(platform: string, versionTag: string): void {
+  const prev = manifestVersionByPlatform.get(platform);
+  if (prev && prev !== versionTag) {
+    const stalePrefix = `${platform}:${prev}:`;
+    for (const key of folderShardCache.keys()) {
+      if (key.startsWith(stalePrefix)) {
+        folderShardCache.delete(key);
+      }
+    }
+  }
+  if (versionTag) {
+    manifestVersionByPlatform.set(platform, versionTag);
+  }
+}
 
 function normalizeBase(url: string | undefined, fallback: string): string {
   return (url && url.trim() ? url.trim() : fallback).replace(/\/+$/, "");
@@ -264,17 +332,22 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
 
   if (env.PATCH_BUCKET) {
     const key = `${getPlatformPrefix(env, platform)}/worker-manifest.json`;
-    const obj = await env.PATCH_BUCKET.get(key);
-    if (obj) {
-      const doc = (await obj.json()) as WorkerManifest;
-      const entry: CachedManifest = {
-        doc,
-        manifestSet: new Set(doc.manifests ?? []),
-        source: `r2://${key}`,
-        loadedAt: now,
-      };
-      manifestCache.set(platform, entry);
-      return entry;
+    try {
+      const obj = await env.PATCH_BUCKET.get(key);
+      if (obj) {
+        const doc = (await obj.json()) as WorkerManifest;
+        pruneStaleFolderShards(platform, doc.folderIndex?.rev || doc.built_at_utc || "");
+        const entry: CachedManifest = {
+          doc,
+          manifestSet: new Set(doc.manifests ?? []),
+          source: `r2://${key}`,
+          loadedAt: now,
+        };
+        manifestCache.set(platform, entry);
+        return entry;
+      }
+    } catch {
+      // Fall back to GitHub Release origin if R2 read/parse fails
     }
   }
 
@@ -289,6 +362,7 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
       } as RequestInit);
       if (resp.ok) {
         const doc = (await resp.json()) as WorkerManifest;
+        pruneStaleFolderShards(platform, doc.folderIndex?.rev || doc.built_at_utc || "");
         const entry: CachedManifest = {
           doc,
           manifestSet: new Set(doc.manifests ?? []),
@@ -313,10 +387,77 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
   return empty;
 }
 
+async function resolveCnFolder(
+  env: Env,
+  platform: string,
+  manifest: WorkerManifest | null,
+  filename: string,
+): Promise<string | null> {
+  const fi = manifest?.folderIndex;
+  if (!fi || !Number.isFinite(fi.shards) || fi.shards <= 0) {
+    return null;
+  }
+  const shardId = folderIndexShard(filename, fi.shards);
+  const shardHex = shardId.toString(16).padStart(2, "0");
+  const versionTag = fi.rev || manifest?.built_at_utc || "";
+  const cacheKey = `${platform}:${versionTag}:${shardHex}`;
+  const now = Date.now();
+  const ttlMs = getCacheTtlMs(env);
+
+  const cached = folderShardCache.get(cacheKey);
+  if (cached && (cached.doc !== null || now - cached.loadedAt < ttlMs)) {
+    const idx = cached.doc?.files?.[filename];
+    return idx !== undefined ? cached.doc?.folders?.[idx] ?? null : null;
+  }
+
+  const flatPrefix = fi.flatPrefix || "cn-folders-";
+  const shardFile = `${flatPrefix}${shardHex}.json`;
+  let shardDoc: FolderShardDoc | null = null;
+
+  if (env.PATCH_BUCKET) {
+    const r2Subdir = (fi.r2Prefix || "folders").replace(/^\/+|\/+$/g, "");
+    const key = `${getPlatformPrefix(env, platform)}/${r2Subdir}/${shardFile}`;
+    try {
+      const obj = await env.PATCH_BUCKET.get(key);
+      if (obj) {
+        shardDoc = (await obj.json()) as FolderShardDoc;
+      }
+    } catch {
+      // Fall back to GitHub Release origin if R2 read/parse fails
+    }
+  }
+
+  if (!shardDoc) {
+    const assetsBase = getAssetsBaseUrl(env, platform);
+    if (assetsBase) {
+      const baseShardUrl = `${assetsBase}/${encodeURIComponent(shardFile)}`;
+      const shardUrl = fi.rev ? baseShardUrl : withCacheVersion(baseShardUrl, versionTag);
+      try {
+        const resp = await fetch(shardUrl, {
+          headers: { "User-Agent": "stellasora-cf-router/2.2" },
+          redirect: "follow",
+          cf: { cacheEverything: true, cacheTtl: fi.rev ? 86400 : versionTag ? 3600 : 60 },
+        } as RequestInit);
+        if (resp.ok) {
+          shardDoc = (await resp.json()) as FolderShardDoc;
+        }
+      } catch {
+        // Fall through cleanly
+      }
+    }
+  }
+
+  folderShardCache.set(cacheKey, { doc: shardDoc, loadedAt: now });
+  const idx = shardDoc?.files?.[filename];
+  return idx !== undefined ? shardDoc?.folders?.[idx] ?? null : null;
+}
+
 export interface ParsedResourcePath {
   platform: string;
   filename: string;
+  encodedFilename: string;
   cnRelativePath: string;
+  hasFolder: boolean;
 }
 
 export function parseResourcePath(pathname: string): ParsedResourcePath | null {
@@ -338,18 +479,40 @@ export function parseResourcePath(pathname: string): ParsedResourcePath | null {
   }
 
   const rest = segments.slice(offset);
-  let filename: string | null = null;
+  let rawFilename: string | null = null;
+  let folderPrefix = "";
+  let hasFolder = false;
   if (rest.length === 1) {
-    filename = rest[0];
+    rawFilename = rest[0];
   } else if (rest.length === 3 && /^\d+$/.test(rest[0]) && FOLDER_HASH_RE.test(rest[1])) {
-    filename = rest[2];
+    folderPrefix = `${rest[0]}/${rest[1]}/`;
+    rawFilename = rest[2];
+    hasFolder = true;
   }
 
-  if (!filename || filename.includes("/")) return null;
+  if (!rawFilename) return null;
+  let filename: string;
+  try {
+    filename = decodeURIComponent(rawFilename);
+  } catch {
+    return null;
+  }
+  if (
+    !filename ||
+    filename === "." ||
+    filename === ".." ||
+    filename.includes("/") ||
+    filename.includes("\\")
+  ) {
+    return null;
+  }
+  const encodedFilename = encodeURIComponent(filename);
   return {
     platform,
     filename,
-    cnRelativePath: `/res/${platform}/${rest.join("/")}`,
+    encodedFilename,
+    cnRelativePath: `/res/${platform}/${folderPrefix}${encodedFilename}`,
+    hasFolder,
   };
 }
 
@@ -403,48 +566,52 @@ async function serveR2Object(
     baseHeaders["ETag"] = `"${etag}"`;
   }
 
-  if (request.method === "HEAD") {
-    const head = await bucket.head(key);
-    if (!head) return null;
-    return new Response(null, {
-      status: 200,
-      headers: { ...baseHeaders, "Content-Length": String(head.size) },
-    });
-  }
-
-  const rangeHeader = request.headers.get("Range");
-  if (rangeHeader) {
-    const head = await bucket.head(key);
-    if (!head) return null;
-    const parsed = parseRangeHeader(rangeHeader, head.size);
-    if (!parsed) {
+  try {
+    if (request.method === "HEAD") {
+      const head = await bucket.head(key);
+      if (!head) return null;
       return new Response(null, {
-        status: 416,
-        headers: { "Content-Range": `bytes */${head.size}`, "Content-Length": "0" },
+        status: 200,
+        headers: { ...baseHeaders, "Content-Length": String(head.size) },
       });
     }
-    const partial = await bucket.get(key, {
-      range: { offset: parsed.offset, length: parsed.length },
-    });
-    if (!partial) return null;
-    recordOriginBytes(env, parsed.length);
-    return new Response(partial.body, {
-      status: 206,
-      headers: {
-        ...baseHeaders,
-        "Content-Length": String(parsed.length),
-        "Content-Range": `bytes ${parsed.offset}-${parsed.end}/${head.size}`,
-      },
-    });
-  }
 
-  const obj = await bucket.get(key);
-  if (!obj) return null;
-  recordOriginBytes(env, obj.size);
-  return new Response(obj.body, {
-    status: 200,
-    headers: { ...baseHeaders, "Content-Length": String(obj.size) },
-  });
+    const rangeHeader = request.headers.get("Range");
+    if (rangeHeader) {
+      const head = await bucket.head(key);
+      if (!head) return null;
+      const parsed = parseRangeHeader(rangeHeader, head.size);
+      if (!parsed) {
+        return new Response(null, {
+          status: 416,
+          headers: { "Content-Range": `bytes */${head.size}`, "Content-Length": "0" },
+        });
+      }
+      const partial = await bucket.get(key, {
+        range: { offset: parsed.offset, length: parsed.length },
+      });
+      if (!partial) return null;
+      recordOriginBytes(env, parsed.length);
+      return new Response(partial.body, {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          "Content-Length": String(parsed.length),
+          "Content-Range": `bytes ${parsed.offset}-${parsed.end}/${head.size}`,
+        },
+      });
+    }
+
+    const obj = await bucket.get(key);
+    if (!obj) return null;
+    recordOriginBytes(env, obj.size);
+    return new Response(obj.body, {
+      status: 200,
+      headers: { ...baseHeaders, "Content-Length": String(obj.size) },
+    });
+  } catch {
+    return null;
+  }
 }
 
 async function serveRemoteAsset(
@@ -658,6 +825,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         cn: loaded.doc?.cn ?? null,
         foreign: loaded.doc?.foreign ?? null,
         summary: loaded.doc?.summary ?? null,
+        folderIndex: loaded.doc?.folderIndex ?? null,
       },
       { headers: { "Cache-Control": "no-store" } },
     );
@@ -667,16 +835,21 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return handleReleaseHelper(request, url, env);
   }
 
-  // 2. Pre-rendered `/meta/{and,win,ios}.html`
-  const metaMatch = /^\/meta\/(and|win|ios)\.html$/.exec(url.pathname);
+  // 2. Pre-rendered `/meta/{and,win,ios}.html` (also tolerate leading double slashes)
+  const metaMatch = /^\/+meta\/(and|win|ios)\.html$/.exec(url.pathname);
   if (metaMatch) {
     const platform = metaMatch[1];
     const cnMetaUrl = `${cnBase}/meta/${platform}.html${url.search}`;
     const blocked = await checkCircuitBreaker(request, env, "game", cnMetaUrl);
     if (blocked) return blocked;
 
+    const loadedMeta = await loadWorkerManifest(env, platform);
+    const metaRef = loadedMeta.doc?.metaFile;
+    const metaEtag = metaRef?.md5 || loadedMeta.doc?.metaMd5;
+
     if (env.PATCH_BUCKET) {
-      const key = `${getPlatformPrefix(env, platform)}/meta/${platform}.html`;
+      const r2Rel = (metaRef?.r2Key ?? `meta/${platform}.html`).replace(/^\/+/, "");
+      const key = `${getPlatformPrefix(env, platform)}/${r2Rel}`;
       const r2Resp = await serveR2Object(
         request,
         env,
@@ -685,20 +858,27 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         "application/octet-stream",
         "public, max-age=60",
         "r2-prerendered-meta",
+        metaEtag,
       );
       if (r2Resp) return r2Resp;
     }
     const assetsBase = getAssetsBaseUrl(env, platform);
     if (assetsBase) {
+      const metaFlatName = metaRef?.flatName;
+      const metaVersion = metaEtag || loadedMeta.doc?.built_at_utc;
+      const metaUrl = metaFlatName
+        ? `${assetsBase}/${encodeURIComponent(metaFlatName)}`
+        : withCacheVersion(`${assetsBase}/meta--${platform}.html`, metaVersion);
       const ghResp = await serveRemoteAsset(
         request,
         env,
-        `${assetsBase}/meta--${platform}.html`,
+        metaUrl,
         "application/octet-stream",
         "public, max-age=60",
-        60,
+        metaFlatName ? 86400 : metaVersion ? 3600 : 60,
         "origin-prerendered-meta",
         cnMetaUrl,
+        metaEtag,
       );
       if (ghResp) return ghResp;
     }
@@ -711,9 +891,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return new Response("Not Found", { status: 404 });
   }
 
-  const { platform, filename, cnRelativePath } = parsed;
-  const cnUrl = `${cnBase}${cnRelativePath}${url.search}`;
-  const blocked = await checkCircuitBreaker(request, env, "game", cnUrl);
+  const { platform, filename, encodedFilename, cnRelativePath, hasFolder } = parsed;
+  const rawCnUrl = `${cnBase}${cnRelativePath}${url.search}`;
+  const blocked = await checkCircuitBreaker(request, env, "game", rawCnUrl);
   if (blocked) return blocked;
 
   const loaded = await loadWorkerManifest(env, platform);
@@ -722,28 +902,38 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
   // 3a. Pre-rendered manifest (`ss_{plat}.mani`, `ss_{plat}_add.mani`, `p_k_m.*`)
   if (loaded.manifestSet.has(filename)) {
+    const manifestRef = loaded.doc?.manifestFiles?.[filename];
+    const manifestEtag = manifestRef?.md5 || loaded.doc?.manifestHashes?.[filename];
+    const manifestVersion = manifestEtag || loaded.doc?.built_at_utc;
     if (env.PATCH_BUCKET) {
+      const r2Rel = (manifestRef?.r2Key ?? `manifests/${filename}`).replace(/^\/+/, "");
       const r2Resp = await serveR2Object(
         request,
         env,
         env.PATCH_BUCKET,
-        `${prefix}/manifests/${filename}`,
+        `${prefix}/${r2Rel}`,
         "text/plain; charset=utf-8",
         "public, max-age=60",
         "r2-prerendered-manifest",
+        manifestEtag,
       );
       if (r2Resp) return r2Resp;
     }
     if (assetsBase) {
+      const manifestFlatName = manifestRef?.flatName;
+      const manifestUrl = manifestFlatName
+        ? `${assetsBase}/${encodeURIComponent(manifestFlatName)}`
+        : withCacheVersion(`${assetsBase}/manifest--${encodeURIComponent(filename)}`, manifestVersion);
       const ghResp = await serveRemoteAsset(
         request,
         env,
-        `${assetsBase}/manifest--${encodeURIComponent(filename)}`,
+        manifestUrl,
         "text/plain; charset=utf-8",
         "public, max-age=60",
-        60,
+        manifestFlatName ? 86400 : manifestVersion ? 3600 : 60,
         "origin-prerendered-manifest",
-        cnUrl,
+        rawCnUrl,
+        manifestEtag,
       );
       if (ghResp) return ghResp;
     }
@@ -768,27 +958,39 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       if (r2Resp) return r2Resp;
     }
     if (assetsBase) {
+      const assetUrl = route.flatName
+        ? `${assetsBase}/${encodeURIComponent(route.flatName)}`
+        : withCacheVersion(`${assetsBase}/${encodeURIComponent(routeKey)}`, route.md5);
       const ghResp = await serveRemoteAsset(
         request,
         env,
-        `${assetsBase}/${encodeURIComponent(routeKey)}`,
+        assetUrl,
         "application/octet-stream",
         "public, max-age=3600",
-        3600,
+        route.flatName || route.md5 ? 86400 : 3600,
         "origin-full-patch",
-        cnUrl,
+        rawCnUrl,
         route.md5,
       );
       if (ghResp) return ghResp;
     }
   }
 
-  // 3c. Unmodified official asset -> instant 302 redirect (or proxy) to CN CDN
-  return passthroughChina(request, cnUrl, passthroughMode, "cn-passthrough");
+  // 3c. Unmodified official asset -> resolve CN folder hash for flat LocalResServerUrl paths, then 302/proxy
+  let targetCnUrl = rawCnUrl;
+  if (!hasFolder && loaded.doc?.folderIndex) {
+    const folder = await resolveCnFolder(env, platform, loaded.doc, filename);
+    if (folder) {
+      targetCnUrl = `${cnBase}/res/${platform}/${folder}/${encodedFilename}${url.search}`;
+    }
+  }
+  return passthroughChina(request, targetCnUrl, passthroughMode, "cn-passthrough");
 }
 
 export function resetCachesForTest(): void {
   manifestCache.clear();
+  folderShardCache.clear();
+  manifestVersionByPlatform.clear();
   fuseState.windowStartMs = 0;
   fuseState.windowOriginBytes = 0;
   fuseState.trippedUntilMs = 0;

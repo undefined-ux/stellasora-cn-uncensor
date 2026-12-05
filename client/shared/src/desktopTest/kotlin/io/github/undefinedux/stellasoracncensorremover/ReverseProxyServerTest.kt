@@ -800,6 +800,13 @@ class ReverseProxyServerTest {
                 assertEquals("UNCENSORED!", it.body!!.string())
             }
 
+            // Leading double slash (e.g. when LocalResServerUrl has a trailing slash) must still match ResourceRouter
+            client.newCall(Request.Builder().url("http://127.0.0.1:${dbProxy.boundPort}//and/$iconBundle").build()).execute().use {
+                assertEquals(200, it.code)
+                assertEquals("\"$targetMd5\"", it.header("ETag"))
+                assertArrayEquals(finalPatchedBytes, it.body!!.bytes())
+            }
+
             assertEquals(6, upstream.requestCount)
         } finally {
             dbProxy.stop()

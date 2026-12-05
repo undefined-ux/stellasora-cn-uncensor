@@ -62,7 +62,7 @@ class ResourceRouter(
 
     fun execute(request: Request): Response? {
         if (request.method != "GET" && request.method != "HEAD") return null
-        val segments = request.url.pathSegments
+        val segments = request.url.pathSegments.filter { it.isNotEmpty() }
 
         // Serve a consistent re-encoded CN `/meta/{and,win}.html` whose checksums match rewritten manifests & assets
         if (segments.size == 2 && segments[0] == "meta" && segments[1].endsWith(".html")) {

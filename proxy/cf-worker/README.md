@@ -5,14 +5,14 @@
 **重存储、零 CPU 耗时**设计的 Cloudflare Workers 云端反代路由器：
 
 - **全量预生成（只存 Full Patch，不存 Diff，零运行时 CPU 开销）**：
-  - 所有完整反和谐 `.unity3d`、预改写并重加密好的 `/meta/and.html`、预改写好的 `ss_and.mani` / `ss_and_add.mani` / `p_*_m.ss_and.mani` 以及轻量索引 `worker-manifest.json` 全部由 GitHub Actions 离线生成并推送至滚动 Release `worker-and-latest`（零信用卡、无限免费存储，Cloudflare 边缘自动缓存；如果未来启用 R2 并绑定 `PATCH_BUCKET`，Worker 会自动优先读取 R2）。
+  - 所有完整反和谐 `.unity3d`（`asset--<h12>--<name>`）、预改写并重加密好的 `/meta/and.html`（`meta--<h12>--and.html`）、预改写好的 `ss_and.mani` / `ss_and_add.mani` / `p_*_m.ss_and.mani`（`manifest--<h12>--<name>`）、分片国服目录哈希索引 `cn-folders--<rev>--00.json`..`1f.json` 以及轻量指针 `worker-manifest.json`（schema v2）全部由 GitHub Actions 离线生成并推送至滚动 Release `worker-and-latest`（零信用卡、无限免费存储；发布时采用不可变内容寻址文件名，先上传新产物再原子切换 `worker-manifest.json`，并保留上一代 N-1 产物供仍在 TTL 窗口内的旧清单平稳过渡；如果未来启用 R2 并绑定 `PATCH_BUCKET`，Worker 优先读取 R2，R2 故障时自动回退 GitHub 源站）。
   - Worker 运行时**零 AES 加解密、零 Protobuf 编解码、零 MD5 计算、零清单改写、零差分合成**，单次请求 CPU 耗时 `< 1 ms`，完美适配 Cloudflare Workers 免费版 `10 ms` CPU 限制。
 - **路由行为**：
   - `/health` 或 `/_router/status` → 查看当前加载版本、存储源及路由统计
   - `/meta/{and,win,ios}.html` → 直接流式返回预加密索引
   - `ss_*.mani` / `p_*_m.*` → 直接流式返回预改写清单
-  - 已反和谐资源（含 `p_k_n.<name>`）→ 直接流式返回完整 `.unity3d`（支持 `Range` / `206` / `HEAD` / `ETag`）
-  - 未修改官服资源 → 直接返回 `302` 跳转至国服官服 CDN（零 Worker 流量消耗）
+  - 已反和谐资源（含 `p_k_n.<name>`）→ 直接流式返回不可变内容寻址的完整 `.unity3d`（支持 `Range` / `206` / `HEAD` / `ETag`）
+  - 未修改官服资源 → 自动按解码后的 UTF-8 文件名查询分片目录哈希索引，补全 `/<ver>/<folder_hash>/` 后返回 `302` 跳转至国服官服 CDN（兼容 `LocalResServerUrl` 扁平路径 `//and/<file>` 及含空格/非 ASCII 文件名，零 Worker 流量消耗）
   - 辅助端点：`/_router/releases/latest`、`/_router/download/<tag>/<asset>`
 
 - **多层熔断与防刷账单保护（按游戏资源 CDN 并发下载特征调优）**：

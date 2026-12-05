@@ -146,7 +146,41 @@ def test_evaluate_update_detects_first_unchanged_and_changes(tmp_path: Path) -> 
     assert r5["changed_fields"] == ["candidates_sha256"]
     assert r5["tag"] == f"{r1['tag']}-{r5['candidates_sha256'][:8]}"
 
-    # 6. GitHub Actions $GITHUB_OUTPUT writer
+    # 6. Legacy/missing worker-manifest triggers rebuild even when CDN is unchanged (without changing patch tag)
+    r_worker_old = evaluate_update(
+        scan1,
+        prev_meta=prev_meta,
+        prev_worker_manifest={"schema": 1, "manifests": ["ss_and.mani"], "routes": {}},
+        require_worker_schema=True,
+    )
+    assert r_worker_old["needs_update"] is True
+    assert r_worker_old["changed_fields"] == ["worker_manifest_format"]
+    assert r_worker_old["tag"] == r1["tag"]
+
+    current_worker = {
+        "schema": 2,
+        "metaFile": {"r2Key": "meta/a--and.html", "flatName": "meta--a--and.html"},
+        "manifests": ["ss_and.mani"],
+        "manifestFiles": {"ss_and.mani": {"r2Key": "manifests/b--ss_and.mani", "flatName": "manifest--b--ss_and.mani"}},
+        "folderIndex": {
+            "shards": 32,
+            "hash": "fnv1a32",
+            "rev": "123456789abc",
+            "r2Prefix": "folders",
+            "flatPrefix": "cn-folders--123456789abc--",
+        },
+        "routes": {"icon-0.unity3d": {"r2Key": "data/full/c--icon-0.unity3d", "flatName": "asset--c--icon-0.unity3d"}},
+    }
+    r_worker_ok = evaluate_update(
+        scan1,
+        prev_meta=prev_meta,
+        prev_worker_manifest=current_worker,
+        require_worker_schema=True,
+    )
+    assert r_worker_ok["needs_update"] is False
+    assert r_worker_ok["reason"] == "up_to_date"
+
+    # 7. GitHub Actions $GITHUB_OUTPUT writer
     gh_out = tmp_path / "github_output.txt"
     write_github_outputs(r4, gh_out)
     text = gh_out.read_text(encoding="utf-8")

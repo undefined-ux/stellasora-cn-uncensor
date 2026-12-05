@@ -15,10 +15,144 @@ from .verifier import VerificationError
 
 PATCH_ASSET_RE = re.compile(r"^p_(\d+)_([undUND])\.(.+)$")
 PATCH_NEW_ASSET_RE = re.compile(r"^p_(\d+)_[nN]\.(.+)$")
+WORKER_MANIFEST_SCHEMA = 2
+FOLDER_INDEX_SHARDS = 32
 
 
 def _md5_bytes(data: bytes) -> str:
     return hashlib.md5(data).hexdigest()
+
+
+def folder_index_shard(filename: str, shard_count: int = FOLDER_INDEX_SHARDS) -> int:
+    """Deterministic FNV-1a 32-bit shard bucket shared with Cloudflare Worker."""
+    h = 0x811C9DC5
+    for b in filename.encode("utf-8"):
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h % shard_count
+
+
+def _build_sharded_folder_index(
+    index: dict[str, IndexedFile],
+    shard_count: int = FOLDER_INDEX_SHARDS,
+) -> tuple[str, list[tuple[str, bytes]]]:
+    """Build compact immutable per-shard JSON maps (`filename -> folder`) for <1ms Worker redirects."""
+    buckets: list[dict[str, str]] = [{} for _ in range(shard_count)]
+    canonical_pairs: list[str] = []
+    for filename, entry in sorted(index.items()):
+        if "/" not in entry.folder:
+            continue
+        buckets[folder_index_shard(filename, shard_count)][filename] = entry.folder
+        canonical_pairs.append(f"{filename}\t{entry.folder}")
+
+    folder_rev = hashlib.sha256("\n".join(canonical_pairs).encode("utf-8")).hexdigest()[:12]
+    out: list[tuple[str, bytes]] = []
+    for shard_id, mapping in enumerate(buckets):
+        folders = sorted(set(mapping.values()))
+        folder_to_id = {folder: idx for idx, folder in enumerate(folders)}
+        payload = {
+            "folders": folders,
+            "files": {name: folder_to_id[folder] for name, folder in sorted(mapping.items())},
+        }
+        shard_name = f"cn-folders--{folder_rev}--{shard_id:02x}.json"
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        out.append((shard_name, raw))
+    return folder_rev, out
+
+
+def is_worker_manifest_current(doc: dict[str, Any] | None) -> bool:
+    """Return True iff `doc` matches the current immutable schema & sharded folder-index contract."""
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("schema") != WORKER_MANIFEST_SCHEMA:
+        return False
+    meta_file = doc.get("metaFile")
+    if not isinstance(meta_file, dict) or not meta_file.get("r2Key") or not meta_file.get("flatName"):
+        return False
+    manifests = doc.get("manifests")
+    manifest_files = doc.get("manifestFiles")
+    if not isinstance(manifests, list) or not isinstance(manifest_files, dict):
+        return False
+    for m_name in manifests:
+        ref = manifest_files.get(m_name)
+        if not isinstance(ref, dict) or not ref.get("r2Key") or not ref.get("flatName"):
+            return False
+    fi = doc.get("folderIndex")
+    if not isinstance(fi, dict):
+        return False
+    if (
+        fi.get("shards") != FOLDER_INDEX_SHARDS
+        or fi.get("hash") != "fnv1a32"
+        or not fi.get("rev")
+        or not fi.get("r2Prefix")
+        or not fi.get("flatPrefix")
+    ):
+        return False
+    routes = doc.get("routes")
+    if not isinstance(routes, dict):
+        return False
+    for route in routes.values():
+        if not isinstance(route, dict) or not route.get("r2Key") or not route.get("flatName"):
+            return False
+    return True
+
+
+def extract_worker_manifest_assets(doc: dict[str, Any] | None) -> tuple[set[str], set[str]]:
+    """
+    Return `(flat_names, r2_keys)` referenced by a `worker-manifest.json` (v1 or v2) so rolling
+    publishes can retain N-1 generation artifacts while isolates drain old manifests.
+    """
+    flat_names: set[str] = set()
+    r2_keys: set[str] = set()
+    if not isinstance(doc, dict):
+        return flat_names, r2_keys
+
+    platform = str(doc.get("platform") or "and")
+
+    meta_file = doc.get("metaFile")
+    if isinstance(meta_file, dict):
+        if meta_file.get("flatName"):
+            flat_names.add(str(meta_file["flatName"]))
+        if meta_file.get("r2Key"):
+            r2_keys.add(str(meta_file["r2Key"]).lstrip("/"))
+    else:
+        flat_names.add(f"meta--{platform}.html")
+        r2_keys.add(f"meta/{platform}.html")
+
+    manifest_files = doc.get("manifestFiles")
+    if isinstance(manifest_files, dict) and manifest_files:
+        for ref in manifest_files.values():
+            if isinstance(ref, dict):
+                if ref.get("flatName"):
+                    flat_names.add(str(ref["flatName"]))
+                if ref.get("r2Key"):
+                    r2_keys.add(str(ref["r2Key"]).lstrip("/"))
+    elif isinstance(doc.get("manifests"), list):
+        for m_name in doc["manifests"]:
+            flat_names.add(f"manifest--{m_name}")
+            r2_keys.add(f"manifests/{m_name}")
+
+    routes = doc.get("routes")
+    if isinstance(routes, dict):
+        for name, route in routes.items():
+            if not isinstance(route, dict):
+                continue
+            flat_names.add(str(route.get("flatName") or name))
+            if route.get("r2Key"):
+                r2_keys.add(str(route["r2Key"]).lstrip("/"))
+
+    fi = doc.get("folderIndex")
+    if isinstance(fi, dict):
+        shards = fi.get("shards")
+        if isinstance(shards, int) and shards > 0:
+            flat_prefix = str(fi.get("flatPrefix") or "cn-folders-")
+            r2_prefix = str(fi.get("r2Prefix") or "folders").strip("/")
+            for shard_id in range(shards):
+                shard_file = f"{flat_prefix}{shard_id:02x}.json"
+                flat_names.add(shard_file)
+                r2_keys.add(f"{r2_prefix}/{shard_file}" if r2_prefix else shard_file)
+
+    return flat_names, r2_keys
 
 
 def _rewrite_asset_line(line: str, routes: dict[str, dict[str, Any]]) -> str:
@@ -168,9 +302,11 @@ def export_worker_bundle(
     plat_dir = out_dir / platform
     meta_dir = plat_dir / "meta"
     mani_dir = plat_dir / "manifests"
+    folders_dir = plat_dir / "folders"
     full_out_dir = plat_dir / "data" / "full"
     meta_dir.mkdir(parents=True, exist_ok=True)
     mani_dir.mkdir(parents=True, exist_ok=True)
+    folders_dir.mkdir(parents=True, exist_ok=True)
     full_out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Pre-rewrite patch manifests first so `$BIN_DIFF_PATCH_INFO` in main manifest is exact
@@ -202,16 +338,29 @@ def export_worker_bundle(
         )
         rendered_manifests[add_mani_name] = add_text.encode("utf-8")
 
-    for m_name, m_bytes in rendered_manifests.items():
-        (mani_dir / m_name).write_bytes(m_bytes)
+    manifest_files: dict[str, dict[str, Any]] = {}
+    manifest_hashes: dict[str, str] = {}
+    for m_name, m_bytes in sorted(rendered_manifests.items()):
+        m_md5 = _md5_bytes(m_bytes)
+        m_h12 = m_md5[:12]
+        m_r2_key = f"manifests/{m_h12}--{m_name}"
+        m_flat_name = f"manifest--{m_h12}--{m_name}"
+        (plat_dir / m_r2_key).write_bytes(m_bytes)
+        manifest_hashes[m_name] = m_md5
+        manifest_files[m_name] = {
+            "r2Key": m_r2_key,
+            "flatName": m_flat_name,
+            "md5": m_md5,
+            "size": len(m_bytes),
+        }
 
     # 3. Update CN index checksums for all pre-rendered manifests & routed assets, then encrypt `/meta/<plat>.html`
     updated_index: dict[str, IndexedFile] = dict(cn_snapshot.index)
 
-    for m_name, m_bytes in rendered_manifests.items():
+    for m_name, m_md5 in manifest_hashes.items():
         orig = updated_index.get(m_name)
         if orig is not None:
-            updated_index[m_name] = IndexedFile(filename=m_name, folder=orig.folder, checksum=_md5_bytes(m_bytes))
+            updated_index[m_name] = IndexedFile(filename=m_name, folder=orig.folder, checksum=m_md5)
 
     for name, route in routes.items():
         target_md5 = str(route["target"]["md5"]).lower()
@@ -236,19 +385,25 @@ def export_worker_bundle(
 
     cn_key = REGIONS["cn"].index_key
     encrypted_meta = encode_cdn_index(updated_index, cn_key)
-    meta_out_path = meta_dir / f"{platform}.html"
+    meta_md5 = _md5_bytes(encrypted_meta)
+    meta_r2_key = f"meta/{meta_md5[:12]}--{platform}.html"
+    meta_flat_name = f"meta--{meta_md5[:12]}--{platform}.html"
+    meta_out_path = plat_dir / meta_r2_key
     meta_out_path.write_bytes(encrypted_meta)
 
-    # 4. Link/copy all full `.unity3d` assets into `<out_dir>/<plat>/data/full/` and build compact worker map
+    # 4. Link/copy all full `.unity3d` assets into immutable content-addressed paths under `<out_dir>/<plat>/data/full/`
     worker_routes: dict[str, dict[str, Any]] = {}
     total_full_bytes = 0
     for name in sorted(routes.keys()):
         route = routes[name]
-        rel_path = str(route["target"].get("localPath") or route["proxyTarget"]).lstrip("/")
-        src_file = full_dir / rel_path
+        src_rel_path = str(route["target"].get("localPath") or route["proxyTarget"]).lstrip("/")
+        src_file = full_dir / src_rel_path
         if not src_file.is_file():
             raise VerificationError(f"Missing full bundle file for {name}: {src_file}")
-        dst_file = plat_dir / rel_path
+        target_md5 = str(route["target"]["md5"]).lower()
+        r2_key = f"data/full/{target_md5[:12]}--{name}"
+        flat_name = f"asset--{target_md5[:12]}--{name}"
+        dst_file = plat_dir / r2_key
         _link_or_copy(src_file, dst_file)
         file_size = dst_file.stat().st_size
         expected_size = int(route["target"]["size"])
@@ -256,27 +411,48 @@ def export_worker_bundle(
             raise VerificationError(f"Full bundle size mismatch on {dst_file}: {file_size} != {expected_size}")
         total_full_bytes += file_size
         worker_routes[name] = {
-            "r2Key": rel_path,
-            "md5": str(route["target"]["md5"]).lower(),
+            "r2Key": r2_key,
+            "flatName": flat_name,
+            "md5": target_md5,
             "size": file_size,
         }
 
-    # 5. Self-verify decrypted `meta/<plat>.html` parity against rendered manifests & routes
+    # 5. Self-verify decrypted `meta/<h12>--<plat>.html` parity against rendered manifests & routes
     verified_index = decode_cdn_index(meta_out_path.read_bytes(), cn_key)
-    for m_name, m_bytes in rendered_manifests.items():
+    for m_name, m_md5 in manifest_hashes.items():
         if m_name in verified_index:
-            if verified_index[m_name].checksum != _md5_bytes(m_bytes):
+            if verified_index[m_name].checksum != m_md5:
                 raise VerificationError(f"Pre-rendered meta/{platform}.html MD5 mismatch for manifest {m_name}")
     for name, info in worker_routes.items():
         if name in verified_index and verified_index[name].checksum != info["md5"]:
             raise VerificationError(f"Pre-rendered meta/{platform}.html MD5 mismatch for asset {name}")
 
+    # 5b. Emit immutable sharded CN CDN folder index (`filename -> <ver>/<folder_hash>`) so flat LocalResServerUrl
+    #     requests (`//and/<file>`) redirect to exact AliyunOSS `/res/<plat>/<ver>/<hash>/<file>` paths.
+    folder_rev, folder_shards = _build_sharded_folder_index(updated_index, FOLDER_INDEX_SHARDS)
+    total_folder_entries = 0
+    for shard_name, shard_bytes in folder_shards:
+        (folders_dir / shard_name).write_bytes(shard_bytes)
+        parsed_shard = json.loads(shard_bytes.decode("utf-8"))
+        shard_folders = parsed_shard["folders"]
+        for fname, fidx in parsed_shard["files"].items():
+            if shard_folders[fidx] != updated_index[fname].folder:
+                raise VerificationError(f"Folder shard verification mismatch for {fname}")
+        total_folder_entries += len(parsed_shard["files"])
+
     built_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     worker_manifest = {
-        "schema": 1,
+        "schema": WORKER_MANIFEST_SCHEMA,
         "mode": "prerendered-full",
         "platform": platform,
         "built_at_utc": built_at_utc,
+        "metaMd5": meta_md5,
+        "metaFile": {
+            "r2Key": meta_r2_key,
+            "flatName": meta_flat_name,
+            "md5": meta_md5,
+            "size": len(encrypted_meta),
+        },
         "cn": report["cn"],
         "foreign": report["foreign"],
         "summary": {
@@ -284,8 +460,20 @@ def export_worker_bundle(
             "totalFullBytes": total_full_bytes,
             "prerenderedManifests": len(rendered_manifests),
             "metaIndexBytes": len(encrypted_meta),
+            "folderIndexShards": FOLDER_INDEX_SHARDS,
+            "folderIndexEntries": total_folder_entries,
+        },
+        "folderIndex": {
+            "shards": FOLDER_INDEX_SHARDS,
+            "hash": "fnv1a32",
+            "rev": folder_rev,
+            "totalEntries": total_folder_entries,
+            "r2Prefix": "folders",
+            "flatPrefix": f"cn-folders--{folder_rev}--",
         },
         "manifests": sorted(rendered_manifests.keys()),
+        "manifestHashes": manifest_hashes,
+        "manifestFiles": manifest_files,
         "routes": worker_routes,
     }
     manifest_json_path = plat_dir / "worker-manifest.json"
@@ -295,19 +483,22 @@ def export_worker_bundle(
         newline="\n",
     )
 
-    # 6. Also emit a flat-filename directory (`<out_dir>/<plat>-flat/`) for zero-R2 GitHub Release hosting:
-    #    - worker-manifest.json
-    #    - meta--<plat>.html
-    #    - manifest--<manifest_name>
-    #    - <asset_name>.unity3d
+    # 6. Also emit an immutable flat-filename directory (`<out_dir>/<plat>-flat/`) for zero-R2 GitHub Release hosting:
+    #    - worker-manifest.json (single atomic cutover pointer, uploaded last)
+    #    - meta--<h12>--<plat>.html
+    #    - manifest--<h12>--<manifest_name>
+    #    - cn-folders--<rev>--00.json .. cn-folders--<rev>--1f.json
+    #    - asset--<h12>--<asset_name>.unity3d
     flat_dir = out_dir / f"{platform}-flat"
     flat_dir.mkdir(parents=True, exist_ok=True)
     _link_or_copy(manifest_json_path, flat_dir / "worker-manifest.json")
-    _link_or_copy(meta_out_path, flat_dir / f"meta--{platform}.html")
-    for m_name in rendered_manifests:
-        _link_or_copy(mani_dir / m_name, flat_dir / f"manifest--{m_name}")
+    _link_or_copy(meta_out_path, flat_dir / meta_flat_name)
+    for m_name, m_ref in manifest_files.items():
+        _link_or_copy(plat_dir / m_ref["r2Key"], flat_dir / m_ref["flatName"])
+    for shard_name, _ in folder_shards:
+        _link_or_copy(folders_dir / shard_name, flat_dir / shard_name)
     for name, info in worker_routes.items():
-        _link_or_copy(plat_dir / info["r2Key"], flat_dir / name)
+        _link_or_copy(plat_dir / info["r2Key"], flat_dir / info["flatName"])
 
     return {
         "platform": platform,
@@ -318,4 +509,7 @@ def export_worker_bundle(
         "total_full_assets": len(worker_routes),
         "total_full_bytes": total_full_bytes,
         "prerendered_manifests": len(rendered_manifests),
+        "folder_index_shards": FOLDER_INDEX_SHARDS,
+        "folder_index_entries": total_folder_entries,
+        "folder_index_rev": folder_rev,
     }

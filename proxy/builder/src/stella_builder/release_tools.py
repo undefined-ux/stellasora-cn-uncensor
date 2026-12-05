@@ -11,6 +11,7 @@ from typing import Any
 import zipfile
 
 from .pipeline import ScanResult, verify_output_dir
+from .worker_bundle import is_worker_manifest_current
 
 PLATFORM_LABELS: dict[str, str] = {
     "and": "android",
@@ -71,8 +72,10 @@ def evaluate_update(
     scan: ScanResult,
     prev_meta: dict[str, Any] | None = None,
     force: bool = False,
+    prev_worker_manifest: dict[str, Any] | None = None,
+    require_worker_schema: bool = False,
 ) -> dict[str, Any]:
-    """Compare a fresh CDN scan against previous `release-meta.json` and decide whether to rebuild."""
+    """Compare a fresh CDN scan against previous `release-meta.json` and worker manifest schema."""
     cn_game_ver = scan.cn_snapshot.latest_manifest.game_ver or scan.cn_snapshot.base_manifest.game_ver
     cn_base_res_ver = scan.cn_snapshot.base_manifest.res_ver
     cn_latest_res_ver = scan.cn_snapshot.latest_manifest.res_ver
@@ -108,6 +111,9 @@ def evaluate_update(
             if cur_val != prev_val:
                 changed_fields.append(field_name)
 
+    if require_worker_schema and not is_worker_manifest_current(prev_worker_manifest):
+        changed_fields.append("worker_manifest_format")
+
     if force:
         needs_update = True
         reason = "forced"
@@ -127,6 +133,7 @@ def evaluate_update(
         and prev_meta is not None
         and needs_update
         and prev_meta.get("tag") == base_tag
+        and "candidates_sha256" in changed_fields
     ):
         tag = f"{base_tag}-{candidates_sha256[:8]}"
 

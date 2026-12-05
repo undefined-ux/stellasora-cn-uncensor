@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { handleRequest, parseResourcePath, resetCachesForTest } from "../src/index.ts";
+import { folderIndexShard, handleRequest, parseResourcePath, resetCachesForTest } from "../src/index.ts";
 
 function makeFakeR2Bucket(store) {
   return {
@@ -39,18 +39,41 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
     assert.deepEqual(parseResourcePath(`/res/and/140/${hash}/icon-0.unity3d`), {
       platform: "and",
       filename: "icon-0.unity3d",
+      encodedFilename: "icon-0.unity3d",
       cnRelativePath: `/res/and/140/${hash}/icon-0.unity3d`,
+      hasFolder: true,
     });
     assert.deepEqual(parseResourcePath(`/and/140/${hash}/ss_and.mani`), {
       platform: "and",
       filename: "ss_and.mani",
+      encodedFilename: "ss_and.mani",
       cnRelativePath: `/res/and/140/${hash}/ss_and.mani`,
+      hasFolder: true,
     });
     assert.deepEqual(parseResourcePath(`/140/${hash}/other.unity3d`), {
       platform: "and",
       filename: "other.unity3d",
+      encodedFilename: "other.unity3d",
       cnRelativePath: `/res/and/140/${hash}/other.unity3d`,
+      hasFolder: true,
     });
+    assert.deepEqual(parseResourcePath("//and/p_12_u.actor_sd_common.unity3d"), {
+      platform: "and",
+      filename: "p_12_u.actor_sd_common.unity3d",
+      encodedFilename: "p_12_u.actor_sd_common.unity3d",
+      cnRelativePath: "/res/and/p_12_u.actor_sd_common.unity3d",
+      hasFolder: false,
+    });
+    assert.deepEqual(parseResourcePath("/and/%E6%98%9F%20%E7%A9%BA.unity3d"), {
+      platform: "and",
+      filename: "星 空.unity3d",
+      encodedFilename: "%E6%98%9F%20%E7%A9%BA.unity3d",
+      cnRelativePath: "/res/and/%E6%98%9F%20%E7%A9%BA.unity3d",
+      hasFolder: false,
+    });
+    assert.equal(parseResourcePath("/and/%E0%A4%A"), null);
+    assert.equal(parseResourcePath("/and/.."), null);
+    assert.equal(parseResourcePath("/and/a%2Fb.unity3d"), null);
     assert.equal(parseResourcePath("/unknown/path/file.bin"), null);
   });
 
@@ -127,38 +150,83 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
     const mainManifestBytes = new TextEncoder().encode("$RES_VER:2611261959\nicon-0.unity3d|cafe|12|9999|0\n");
     const fullBundleBytes = new TextEncoder().encode("GITHUB_FULL!");
 
+    const metaMd5 = "11111111111111111111111111111111";
+    const maniMd5 = "22222222222222222222222222222222";
+    const assetMd5 = "cafecafecafecafecafecafecafecafe";
+    const rev = "aabbccddeeff";
+    const cnPatchFile = "p_12_u.actor_sd_common.unity3d";
+    const utf8File = "星 空.unity3d";
+    const cnPatchFolder = "152/d8b4bd4ca343ee31aa647228dae28468";
+    const utf8Folder = "153/0123456789abcdef0123456789abcdef";
+    const cnPatchShardHex = folderIndexShard(cnPatchFile, 32).toString(16).padStart(2, "0");
+    const utf8ShardHex = folderIndexShard(utf8File, 32).toString(16).padStart(2, "0");
+
     const workerManifest = {
-      schema: 1,
+      schema: 2,
       mode: "prerendered-full",
       platform: "and",
       built_at_utc: "2026-12-02T18:00:00Z",
+      metaMd5,
+      metaFile: {
+        r2Key: `meta/${metaMd5.slice(0, 12)}--and.html`,
+        flatName: `meta--${metaMd5.slice(0, 12)}--and.html`,
+        md5: metaMd5,
+        size: metaBytes.byteLength,
+      },
       cn: { gameVersion: "2.1.1", baseResVer: "2610161355", latestResVer: "2611261959", patchCount: 11, totalManifestAssets: 21718 },
       foreign: { region: "intl", gameVersion: "2.1.1", baseResVer: "2610161408", latestResVer: "2611251726", patchCount: 9, totalManifestAssets: 21948 },
       summary: { totalFullAssets: 1, totalFullBytes: fullBundleBytes.byteLength, prerenderedManifests: 1, metaIndexBytes: metaBytes.byteLength },
+      folderIndex: {
+        shards: 32,
+        hash: "fnv1a32",
+        rev,
+        totalEntries: 2,
+        r2Prefix: "folders",
+        flatPrefix: `cn-folders--${rev}--`,
+      },
       manifests: ["ss_and.mani"],
+      manifestHashes: { "ss_and.mani": maniMd5 },
+      manifestFiles: {
+        "ss_and.mani": {
+          r2Key: `manifests/${maniMd5.slice(0, 12)}--ss_and.mani`,
+          flatName: `manifest--${maniMd5.slice(0, 12)}--ss_and.mani`,
+          md5: maniMd5,
+          size: mainManifestBytes.byteLength,
+        },
+      },
       routes: {
         "icon-0.unity3d": {
-          r2Key: "data/full/icon-0.unity3d",
-          md5: "cafecafecafecafecafecafecafecafe",
+          r2Key: `data/full/${assetMd5.slice(0, 12)}--icon-0.unity3d`,
+          flatName: `asset--${assetMd5.slice(0, 12)}--icon-0.unity3d`,
+          md5: assetMd5,
           size: fullBundleBytes.byteLength,
         },
       },
     };
 
+    const fetchedUrls = [];
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {
       const urlStr = typeof input === "string" ? input : input.url;
-      if (urlStr.endsWith("/worker-manifest.json")) {
+      fetchedUrls.push(urlStr);
+      const parsedUrl = new URL(urlStr);
+      if (parsedUrl.pathname.endsWith("/worker-manifest.json")) {
         return Response.json(workerManifest);
       }
-      if (urlStr.endsWith("/meta--and.html")) {
+      if (parsedUrl.pathname.endsWith(`/meta--${metaMd5.slice(0, 12)}--and.html`)) {
         return new Response(metaBytes, { status: 200, headers: { "Content-Length": String(metaBytes.byteLength) } });
       }
-      if (urlStr.endsWith("/manifest--ss_and.mani")) {
+      if (parsedUrl.pathname.endsWith(`/manifest--${maniMd5.slice(0, 12)}--ss_and.mani`)) {
         return new Response(mainManifestBytes, { status: 200, headers: { "Content-Length": String(mainManifestBytes.byteLength) } });
       }
-      if (urlStr.endsWith("/icon-0.unity3d")) {
+      if (parsedUrl.pathname.endsWith(`/asset--${assetMd5.slice(0, 12)}--icon-0.unity3d`)) {
         return new Response(fullBundleBytes, { status: 200, headers: { "Content-Length": String(fullBundleBytes.byteLength) } });
+      }
+      if (parsedUrl.pathname.endsWith(`/cn-folders--${rev}--${cnPatchShardHex}.json`)) {
+        return Response.json({ folders: [cnPatchFolder], files: { [cnPatchFile]: 0 } });
+      }
+      if (parsedUrl.pathname.endsWith(`/cn-folders--${rev}--${utf8ShardHex}.json`)) {
+        return Response.json({ folders: [utf8Folder], files: { [utf8File]: 0 } });
       }
       return new Response("not found", { status: 404 });
     };
@@ -172,6 +240,7 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
       const metaResp = await handleRequest(new Request("https://router.example/meta/and.html"), env);
       assert.equal(metaResp.status, 200);
       assert.equal(metaResp.headers.get("X-Router-Action"), "origin-prerendered-meta");
+      assert.equal(metaResp.headers.get("ETag"), `"${metaMd5}"`);
       assert.deepEqual(new Uint8Array(await metaResp.arrayBuffer()), metaBytes);
 
       const maniResp = await handleRequest(
@@ -187,7 +256,45 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
       );
       assert.equal(assetResp.status, 200);
       assert.equal(assetResp.headers.get("X-Router-Action"), "origin-full-patch");
+      assert.equal(assetResp.headers.get("ETag"), `"${assetMd5}"`);
       assert.equal(await assetResp.text(), "GITHUB_FULL!");
+
+      // Flat LocalResServerUrl request (`//and/<filename>`) resolves exact CN folder hash via shard
+      const flatResp = await handleRequest(
+        new Request(`https://router.example//and/${cnPatchFile}`),
+        env,
+      );
+      assert.equal(flatResp.status, 302);
+      assert.equal(flatResp.headers.get("X-Router-Action"), "cn-passthrough-redirect");
+      assert.equal(
+        flatResp.headers.get("Location"),
+        `https://nova-static.yostar.cn/res/and/${cnPatchFolder}/${cnPatchFile}`,
+      );
+
+      // Percent-encoded spaces & non-ASCII filename decodes for shard lookup and stays encoded in Location
+      const utf8Resp = await handleRequest(
+        new Request("https://router.example/and/%E6%98%9F%20%E7%A9%BA.unity3d"),
+        env,
+      );
+      assert.equal(utf8Resp.status, 302);
+      assert.equal(
+        utf8Resp.headers.get("Location"),
+        `https://nova-static.yostar.cn/res/and/${utf8Folder}/%E6%98%9F%20%E7%A9%BA.unity3d`,
+      );
+
+      // Second request for the same shard hits in-isolate cache (no duplicate shard fetch)
+      const shardFetchesBefore = fetchedUrls.filter((u) => u.includes(`cn-folders--${rev}--${cnPatchShardHex}.json`)).length;
+      const flatResp2 = await handleRequest(
+        new Request(`https://router.example/and/${cnPatchFile}`),
+        env,
+      );
+      assert.equal(flatResp2.status, 302);
+      assert.equal(
+        flatResp2.headers.get("Location"),
+        `https://nova-static.yostar.cn/res/and/${cnPatchFolder}/${cnPatchFile}`,
+      );
+      const shardFetchesAfter = fetchedUrls.filter((u) => u.includes(`cn-folders--${rev}--${cnPatchShardHex}.json`)).length;
+      assert.equal(shardFetchesAfter, shardFetchesBefore);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -288,5 +395,126 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
     assert.equal(health.status, 200);
     const healthJson = await health.json();
     assert.equal(healthJson.circuitBreaker.isolateFuseTripped, true);
+  });
+
+  it("keeps ETag and payload consistent across rolling releases and falls back cleanly when R2 shard reads fail", async () => {
+    resetCachesForTest();
+    const oldMd5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const newMd5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const oldBytes = new TextEncoder().encode("OLD_V1_BUNDLE");
+    const newBytes = new TextEncoder().encode("NEW_V2_BUNDLE");
+    const rev = "112233445566";
+    const cnFile = "p_12_u.actor_sd_common.unity3d";
+    const cnFolder = "152/d8b4bd4ca343ee31aa647228dae28468";
+    const shardHex = folderIndexShard(cnFile, 32).toString(16).padStart(2, "0");
+
+    let liveManifest = {
+      schema: 2,
+      mode: "prerendered-full",
+      platform: "and",
+      built_at_utc: "2026-12-04T09:00:00Z",
+      cn: { gameVersion: "2.2.0", baseResVer: "1", latestResVer: "13", patchCount: 13, totalManifestAssets: 1 },
+      foreign: { region: "intl", gameVersion: "2.2.0", baseResVer: "1", latestResVer: "11", patchCount: 11, totalManifestAssets: 1 },
+      summary: { totalFullAssets: 1, totalFullBytes: oldBytes.byteLength, prerenderedManifests: 0, metaIndexBytes: 0 },
+      folderIndex: { shards: 32, hash: "fnv1a32", rev, totalEntries: 1, r2Prefix: "folders", flatPrefix: `cn-folders--${rev}--` },
+      manifests: [],
+      routes: {
+        "icon-0.unity3d": {
+          r2Key: `data/full/${oldMd5.slice(0, 12)}--icon-0.unity3d`,
+          flatName: `asset--${oldMd5.slice(0, 12)}--icon-0.unity3d`,
+          md5: oldMd5,
+          size: oldBytes.byteLength,
+        },
+      },
+    };
+
+    const originAssets = new Map([
+      [`asset--${oldMd5.slice(0, 12)}--icon-0.unity3d`, oldBytes],
+    ]);
+
+    // R2 bucket throws on folder shard reads and returns malformed JSON on manifest reads -> must fall back to GitHub origin
+    const flakyR2 = {
+      async head() {
+        throw new Error("R2 transient outage");
+      },
+      async get(key) {
+        if (key.endsWith("worker-manifest.json")) {
+          return {
+            size: 3,
+            async json() {
+              throw new SyntaxError("corrupt R2 json");
+            },
+          };
+        }
+        throw new Error(`R2 get failed for ${key}`);
+      },
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const urlStr = typeof input === "string" ? input : input.url;
+      const parsed = new URL(urlStr);
+      const leaf = parsed.pathname.split("/").pop();
+      if (leaf === "worker-manifest.json") {
+        return Response.json(liveManifest);
+      }
+      if (leaf === `cn-folders--${rev}--${shardHex}.json`) {
+        return Response.json({ folders: [cnFolder], files: { [cnFile]: 0 } });
+      }
+      const payload = originAssets.get(leaf);
+      if (payload) {
+        return new Response(payload, { status: 200, headers: { "Content-Length": String(payload.byteLength) } });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    try {
+      const env = {
+        PATCH_BUCKET: flakyR2,
+        ASSETS_BASE_URL: "https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/worker-{platform}-latest",
+        PASSTHROUGH_MODE: "redirect",
+      };
+
+      // Warm isolate with v1 manifest (R2 throws -> falls back cleanly to GitHub origin)
+      const r1 = await handleRequest(new Request("https://router.example/and/icon-0.unity3d"), env);
+      assert.equal(r1.status, 200);
+      assert.equal(r1.headers.get("ETag"), `"${oldMd5}"`);
+      assert.equal(await r1.text(), "OLD_V1_BUNDLE");
+
+      // Rolling release publishes v2 immutable asset while retaining N-1 (v1), then switches liveManifest
+      originAssets.set(`asset--${newMd5.slice(0, 12)}--icon-0.unity3d`, newBytes);
+      liveManifest = {
+        ...liveManifest,
+        built_at_utc: "2026-12-04T15:00:00Z",
+        routes: {
+          "icon-0.unity3d": {
+            r2Key: `data/full/${newMd5.slice(0, 12)}--icon-0.unity3d`,
+            flatName: `asset--${newMd5.slice(0, 12)}--icon-0.unity3d`,
+            md5: newMd5,
+            size: newBytes.byteLength,
+          },
+        },
+      };
+
+      // Stale isolate still holding v1 manifest STILL receives OLD_V1_BUNDLE matching ETag=oldMd5!
+      const rStale = await handleRequest(new Request("https://router.example/and/icon-0.unity3d"), env);
+      assert.equal(rStale.status, 200);
+      assert.equal(rStale.headers.get("ETag"), `"${oldMd5}"`);
+      assert.equal(await rStale.text(), "OLD_V1_BUNDLE");
+
+      // Flaky R2 folder shard read falls back to GitHub origin and returns exact folder redirect
+      const rFolder = await handleRequest(new Request(`https://router.example//and/${cnFile}`), env);
+      assert.equal(rFolder.status, 302);
+      assert.equal(rFolder.headers.get("Location"), `https://nova-static.yostar.cn/res/and/${cnFolder}/${cnFile}`);
+
+      // Fresh isolate picks up v2 manifest and receives NEW_V2_BUNDLE matching ETag=newMd5
+      resetCachesForTest();
+      const rNew = await handleRequest(new Request("https://router.example/and/icon-0.unity3d"), env);
+      assert.equal(rNew.status, 200);
+      assert.equal(rNew.headers.get("ETag"), `"${newMd5}"`);
+      assert.equal(await rNew.text(), "NEW_V2_BUNDLE");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

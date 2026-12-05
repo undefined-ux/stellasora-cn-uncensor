@@ -84,6 +84,17 @@ def _build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--cache-dir", type=Path, default=Path(".cache/stella-builder"))
     pc.add_argument("--policy", type=Path, default=None)
     pc.add_argument("--prev-meta", type=Path, default=None, help="Path to previous release-meta.json (if any).")
+    pc.add_argument(
+        "--prev-worker-manifest",
+        type=Path,
+        default=None,
+        help="Path to current live worker-manifest.json to check format/schema upgrades.",
+    )
+    pc.add_argument(
+        "--require-worker-schema",
+        action="store_true",
+        help="Require live worker-manifest.json to match current immutable sharded schema.",
+    )
     pc.add_argument("--force", action="store_true", help="Force needs_update=true regardless of previous release.")
     pc.add_argument("--out-json", type=Path, default=None, help="Optional JSON path to save update-check result.")
     pc.add_argument("--github-output", type=Path, default=None, help="Optional $GITHUB_OUTPUT file to append outputs.")
@@ -215,7 +226,19 @@ def main(argv: list[str] | None = None) -> int:
         prev_meta = None
         if args.prev_meta and args.prev_meta.is_file():
             prev_meta = json.loads(args.prev_meta.read_text(encoding="utf-8"))
-        result = evaluate_update(scan, prev_meta=prev_meta, force=args.force)
+        prev_worker_manifest = None
+        if args.prev_worker_manifest and args.prev_worker_manifest.is_file():
+            try:
+                prev_worker_manifest = json.loads(args.prev_worker_manifest.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                prev_worker_manifest = None
+        result = evaluate_update(
+            scan,
+            prev_meta=prev_meta,
+            force=args.force,
+            prev_worker_manifest=prev_worker_manifest,
+            require_worker_schema=args.require_worker_schema,
+        )
         if args.out_json:
             args.out_json.parent.mkdir(parents=True, exist_ok=True)
             args.out_json.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
