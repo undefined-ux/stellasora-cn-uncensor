@@ -144,7 +144,7 @@ class ResourceRouter(
         private val mainManifest = platform.mainManifest
         private val addManifest = platform.addManifest
         private val metaIndexKey = "meta/${platform.code}.html"
-        private val patchManifest = Regex("p_[0-9]+_m\\.${Regex.escape(mainManifest)}")
+        private val patchManifest = Regex("p_([0-9]+)_m\\.${Regex.escape(mainManifest)}")
 
         private val missingArtwork = ConcurrentHashMap<String, String>()
         private val deltaLocks = ConcurrentHashMap<String, Any>()
@@ -599,6 +599,29 @@ class ResourceRouter(
                         extraEntries[targetName] = entry.copy(checksum = route.targetMd5)
                     }
                 }
+
+                // Ensure every converted/injected `p_k_n.<name>` in rewritten patch manifests exists in `/meta/{plat}.html`
+                for (k in 1..files.patchVer) {
+                    val pName = "p_${k}_m.$mainManifest"
+                    val rawPatch = files.manifests[pName] ?: continue
+                    val rewritten = rewritePatchManifestWithDb(
+                        original = rawPatch,
+                        files = files,
+                        patchNum = k,
+                        isLatestPatch = (k == files.patchVer),
+                    )
+                    val fallbackEntry = updatedEntries[pName] ?: updatedEntries[mainManifest]
+                    for (targetName in rewritten.emittedNewTargets) {
+                        val route = activeByName[targetName] ?: continue
+                        val pNewName = "p_${k}_n.$targetName"
+                        val baseEntry = updatedEntries[pNewName]
+                            ?: updatedEntries[targetName]
+                            ?: extraEntries[targetName]
+                            ?: fallbackEntry
+                            ?: continue
+                        extraEntries[pNewName] = baseEntry.copy(checksum = route.targetMd5)
+                    }
+                }
                 updatedEntries.putAll(extraEntries)
             } else {
                 for ((name, artwork) in files.artwork) {
@@ -656,9 +679,18 @@ class ResourceRouter(
             if (routeStore == null) {
                 return rewriteManifestDynamic(original, files)
             }
+            val patchMatch = patchManifest.matchEntire(filename)
             return when {
                 filename == mainManifest -> rewriteMainManifestWithDb(original, files)
-                patchManifest.matches(filename) -> rewritePatchManifestWithDb(original, files).text
+                patchMatch != null -> {
+                    val k = patchMatch.groupValues[1].toIntOrNull() ?: 0
+                    rewritePatchManifestWithDb(
+                        original = original,
+                        files = files,
+                        patchNum = k,
+                        isLatestPatch = (k > 0 && k == files.patchVer),
+                    ).text
+                }
                 else -> rewriteAssetLinesOnlyWithDb(original, files)
             }
         }
@@ -669,21 +701,28 @@ class ResourceRouter(
             for (k in 1..files.patchVer) {
                 val pName = "p_${k}_m.$mainManifest"
                 val rawPatch = files.manifests[pName] ?: continue
-                val rewritten = rewritePatchManifestWithDb(rawPatch, files)
+                val rewritten = rewritePatchManifestWithDb(
+                    original = rawPatch,
+                    files = files,
+                    patchNum = k,
+                    isLatestPatch = (k == files.patchVer),
+                )
                 patchStats[k] = rewritten.patchCount to rewritten.totalPatchBytes
             }
 
             val out = ArrayList<String>()
             for (line in original.splitToSequence('\n')) {
-                if (line.startsWith("\$BIN_DIFF_PATCH_INFO:")) {
-                    val spec = line.removePrefix("\$BIN_DIFF_PATCH_INFO:")
+                val stripped = line.removeSuffix("\r")
+                val cr = if (line.endsWith("\r")) "\r" else ""
+                if (stripped.startsWith("\$BIN_DIFF_PATCH_INFO:")) {
+                    val spec = stripped.removePrefix("\$BIN_DIFF_PATCH_INFO:")
                     val parts = spec.split('|').toMutableList()
                     val k = parts.getOrNull(0)?.toIntOrNull()
                     val stats = k?.let { patchStats[it] }
                     if (parts.size >= 4 && stats != null) {
                         parts[2] = stats.first.toString()
                         parts[3] = stats.second.toString()
-                        out.add("\$BIN_DIFF_PATCH_INFO:${parts.joinToString("|")}")
+                        out.add("\$BIN_DIFF_PATCH_INFO:${parts.joinToString("|")}$cr")
                         continue
                     }
                     out.add(line)
@@ -694,18 +733,50 @@ class ResourceRouter(
             return out.joinToString("\n")
         }
 
-        private fun rewritePatchManifestWithDb(original: String, files: Snapshot): RewrittenPatchManifest {
-            val store = routeStore ?: return RewrittenPatchManifest(original, 0, 0L)
-            val out = ArrayList<String>()
+        private fun rewritePatchManifestWithDb(
+            original: String,
+            files: Snapshot,
+            patchNum: Int = 0,
+            isLatestPatch: Boolean = false,
+        ): RewrittenPatchManifest {
+            val store = routeStore ?: return RewrittenPatchManifest(original, 0, 0L, emptyList())
+            val lines = original.split('\n')
+            val eolCr = if (lines.any { it.endsWith("\r") }) "\r" else ""
+
+            val presentAssets = HashSet<String>()
+            val deletedAssets = HashSet<String>()
+            for (line in lines) {
+                val stripped = line.removeSuffix("\r")
+                if (stripped.isEmpty()) continue
+                if (stripped.startsWith("\$BIN_DIFF_PATCH_FILE:")) {
+                    val spec = stripped.removePrefix("\$BIN_DIFF_PATCH_FILE:")
+                    val patchName = spec.substringBefore('|')
+                    val m = patchAsset.matchEntire(patchName)
+                    if (m != null && m.groupValues[2].equals("d", ignoreCase = true)) {
+                        deletedAssets.add(m.groupValues[3])
+                    }
+                    continue
+                }
+                if (stripped.startsWith('$')) continue
+                val sep = stripped.indexOf('|')
+                if (sep > 0) presentAssets.add(stripped.substring(0, sep))
+            }
+
+            val out = ArrayList<String>(lines.size + store.routesByFilename.size)
             var patchCount = 0
             var totalPatchBytes = 0L
+            val emittedNewTargets = LinkedHashSet<String>()
+            var lastHeaderIdx = -1
 
-            for (line in original.splitToSequence('\n')) {
-                if (line.startsWith("\$BIN_DIFF_PATCH_FILE:")) {
-                    val spec = line.removePrefix("\$BIN_DIFF_PATCH_FILE:")
+            for (line in lines) {
+                val stripped = line.removeSuffix("\r")
+                val cr = if (line.endsWith("\r")) "\r" else ""
+                if (stripped.startsWith("\$BIN_DIFF_PATCH_FILE:")) {
+                    val spec = stripped.removePrefix("\$BIN_DIFF_PATCH_FILE:")
                     val parts = spec.split('|').toMutableList()
                     val patchName = parts.getOrNull(0).orEmpty()
                     val match = patchAsset.matchEntire(patchName)
+                    val pNum = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: patchNum
                     val opChar = match?.groupValues?.getOrNull(2)?.lowercase()
                     val targetName = match?.groupValues?.getOrNull(3)
                     val route = targetName?.let { store.routesByFilename[it] }
@@ -715,13 +786,25 @@ class ResourceRouter(
 
                     if (routeActive) {
                         when (opChar) {
-                            "u" -> continue
+                            "u" -> {
+                                if (isLatestPatch && pNum > 0 && targetName !in emittedNewTargets) {
+                                    out.add("\$BIN_DIFF_PATCH_FILE:p_${pNum}_n.$targetName|${route.targetMd5}|${route.targetSize}|0|N$cr")
+                                    lastHeaderIdx = out.size - 1
+                                    emittedNewTargets.add(targetName)
+                                    patchCount++
+                                    totalPatchBytes += route.targetSize
+                                }
+                                continue
+                            }
                             "n" -> {
+                                if (targetName in emittedNewTargets) continue
                                 if (parts.size >= 3) {
                                     parts[1] = route.targetMd5
                                     parts[2] = route.targetSize.toString()
                                 }
-                                out.add("\$BIN_DIFF_PATCH_FILE:${parts.joinToString("|")}")
+                                out.add("\$BIN_DIFF_PATCH_FILE:${parts.joinToString("|")}$cr")
+                                lastHeaderIdx = out.size - 1
+                                emittedNewTargets.add(targetName)
                                 patchCount++
                                 totalPatchBytes += route.targetSize
                                 continue
@@ -729,13 +812,36 @@ class ResourceRouter(
                         }
                     }
                     out.add(line)
+                    lastHeaderIdx = out.size - 1
                     patchCount++
                     totalPatchBytes += parts.getOrNull(2)?.toLongOrNull() ?: 0L
                     continue
                 }
+                if (stripped.startsWith('$')) {
+                    out.add(line)
+                    lastHeaderIdx = out.size - 1
+                    continue
+                }
                 out.add(rewriteAssetLineWithDb(line, store, files))
             }
-            return RewrittenPatchManifest(out.joinToString("\n"), patchCount, totalPatchBytes)
+
+            if (isLatestPatch && patchNum > 0) {
+                val injected = ArrayList<String>()
+                for (name in store.routesByFilename.keys.sorted()) {
+                    if (name in emittedNewTargets || name in deletedAssets || name !in presentAssets) continue
+                    val route = store.routesByFilename[name] ?: continue
+                    if (isMissing(name, route.targetMd5) || !isDbRouteCompatible(route, files)) continue
+                    injected.add("\$BIN_DIFF_PATCH_FILE:p_${patchNum}_n.$name|${route.targetMd5}|${route.targetSize}|0|N$eolCr")
+                    emittedNewTargets.add(name)
+                    patchCount++
+                    totalPatchBytes += route.targetSize
+                }
+                if (injected.isNotEmpty()) {
+                    out.addAll(lastHeaderIdx + 1, injected)
+                }
+            }
+
+            return RewrittenPatchManifest(out.joinToString("\n"), patchCount, totalPatchBytes, emittedNewTargets.sorted())
         }
 
         private fun rewriteAssetLinesOnlyWithDb(original: String, files: Snapshot): String {
@@ -830,6 +936,7 @@ class ResourceRouter(
         val text: String,
         val patchCount: Int,
         val totalPatchBytes: Long,
+        val emittedNewTargets: List<String> = emptyList(),
     )
 
     private class LimitedInputStream(
@@ -877,8 +984,8 @@ class ResourceRouter(
         private val REFRESH_INTERVAL = TimeUnit.MINUTES.toNanos(5)
         private val manifestFetchPool = Dispatchers.IO.limitedParallelism(6)
         private val folderHashPattern = Regex("[0-9a-f]{32}")
-        private val patchAsset = Regex("p_([0-9]+)_([nud])\\.(.+)")
-        private val patchNewAsset = Regex("p_([0-9]+)_n\\.(.+)")
+        private val patchAsset = Regex("p_([0-9]+)_([nudNUD])\\.(.+)")
+        private val patchNewAsset = Regex("p_([0-9]+)_[nN]\\.(.+)")
 
         private val artworkName = Regex(
             """^(?:(?:char|npc)_(?:2d|l2d)_\d+|char_avg_2d_avg\d+_\d+|disc_(?:l2d_)?\d+|icon-[0-9a-f]+|ui_gachacover_cover_\d+)\.unity3d$""",

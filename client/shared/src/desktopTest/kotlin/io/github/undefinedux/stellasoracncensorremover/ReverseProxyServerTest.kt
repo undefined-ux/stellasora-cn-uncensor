@@ -576,6 +576,9 @@ class ReverseProxyServerTest {
                 it.body!!.string()
             }
             assertTrue(!patchedMani.contains("\$BIN_DIFF_PATCH_FILE:p_1_u.$iconBundle"))
+            assertTrue(patchedMani.contains("\$BIN_DIFF_PATCH_FILE:p_1_n.$iconBundle|local-icon-md5|${localPayload.size}|0|N"))
+            assertTrue(patchedMani.contains("\$BIN_DIFF_PATCH_FILE:p_1_n.$aliasBundle|intl-disc-md5|180|0|N"))
+            assertTrue(!patchedMani.contains("p_1_n.$staleBundle"))
             assertTrue(patchedMani.contains("$iconBundle|local-icon-md5|${localPayload.size}|999001|"))
             assertTrue(patchedMani.contains("$aliasBundle|intl-disc-md5|180|888002|"))
             assertTrue(patchedMani.contains("$staleBundle|cn-stale-new|300|333|"))
@@ -1049,8 +1052,9 @@ class ReverseProxyServerTest {
             val metaBytes = client.newCall(Request.Builder().url("$root/meta/and.html").build()).execute().use { it.body!!.bytes() }
 
             val expectedP1Sum = coverPayload.size + 2000
+            val expectedP2Sum = 300 + iconPayload.size + coverPayload.size
             assertTrue(mainBody.contains("\$BIN_DIFF_PATCH_INFO:1|101|2|$expectedP1Sum"))
-            assertTrue(mainBody.contains("\$BIN_DIFF_PATCH_INFO:2|102|1|300"))
+            assertTrue(mainBody.contains("\$BIN_DIFF_PATCH_INFO:2|102|3|$expectedP2Sum"))
             assertTrue(mainBody.contains("$iconBundle|$iconTargetMd5|${iconPayload.size}|900001|"))
 
             assertTrue(!p1Body.contains("p_1_u.$iconBundle"))
@@ -1059,17 +1063,29 @@ class ReverseProxyServerTest {
             assertTrue(p1Body.contains("$iconBundle|$iconTargetMd5|${iconPayload.size}|900001|"))
             assertTrue(p1Body.contains("$coverBundle|$coverTargetMd5|${coverPayload.size}|900002|"))
 
+            // Latest patch p_2_m must emit p_2_n directives for every active routed asset so OTA updates
+            // from any older version (including CN-stripped p_1_u and INTL-only changes) stay synced.
+            assertTrue(p2Body.contains("\$BIN_DIFF_PATCH_FILE:p_2_u.$untouched|diff-untouched-2|300|@cn-untouched-p1|U"))
+            assertTrue(p2Body.contains("\$BIN_DIFF_PATCH_FILE:p_2_n.$iconBundle|$iconTargetMd5|${iconPayload.size}|0|N"))
+            assertTrue(p2Body.contains("\$BIN_DIFF_PATCH_FILE:p_2_n.$coverBundle|$coverTargetMd5|${coverPayload.size}|0|N"))
+
             val decoded = CdnIndex.decode(metaBytes, CdnRegion.CHINA.indexKey)
             assertEquals(DeltaPatcher.md5Hex(mainBody.toByteArray(Charsets.UTF_8)), decoded[main]?.checksum)
             assertEquals(DeltaPatcher.md5Hex(p1Body.toByteArray(Charsets.UTF_8)), decoded[p1]?.checksum)
             assertEquals(DeltaPatcher.md5Hex(p2Body.toByteArray(Charsets.UTF_8)), decoded[p2]?.checksum)
             assertEquals(iconTargetMd5, decoded[iconBundle]?.checksum)
             assertEquals(coverTargetMd5, decoded["p_1_n.$coverBundle"]?.checksum)
+            assertEquals(iconTargetMd5, decoded["p_2_n.$iconBundle"]?.checksum)
+            assertEquals(coverTargetMd5, decoded["p_2_n.$coverBundle"]?.checksum)
             assertEquals(coverTargetMd5, decoded[coverBundle]?.checksum)
 
             client.newCall(Request.Builder().url("$root/and/151/$folder/p_1_n.$coverBundle").build()).execute().use { resp ->
                 assertEquals(200, resp.code)
                 assertArrayEquals(coverPayload, resp.body!!.bytes())
+            }
+            client.newCall(Request.Builder().url("$root/and/151/$folder/p_2_n.$iconBundle").build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertArrayEquals(iconPayload, resp.body!!.bytes())
             }
         } finally {
             dbProxy.stop()

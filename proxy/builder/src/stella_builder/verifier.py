@@ -7,6 +7,7 @@ import hashlib
 from .classifier import BundlePlan
 from .unity_fs import (
     AuthorizedSlice,
+    BundlePPtrSummary,
     extract_bundle_nodes,
     inspect_container_paths,
     inspect_object_multiset,
@@ -261,3 +262,52 @@ def verify_built_bundle(
             summary=res.summary,
         )
     raise VerificationError(f"Cannot verify bundle with strategy={plan.strategy!r}")
+
+
+def verify_cross_bundle_references(
+    target_summaries: dict[str, BundlePPtrSummary],
+    extra_dependent_summaries: dict[str, BundlePPtrSummary] | None = None,
+) -> tuple[int, int]:
+    """
+    Verify that every external cross-bundle `PPtr(m_FileID, m_PathID)` referencing any built
+    bundle's `CAB-*` SerializedFile resolves to an existing `m_PathID` in the built bundle.
+
+    This catches CN-vs-Foreign `m_PathID` mismatches (e.g. a CN-based `char_2d_*` or `disc_*`
+    bundle referencing a Foreign-based `char_l2d_*` or `disc_l2d_*` bundle).
+
+    Returns `(edges_checked, total_pptrs_checked)`.
+    """
+    cab_to_target: dict[str, BundlePPtrSummary] = {}
+    for summary in target_summaries.values():
+        cab_to_target[summary.cab_name] = summary
+
+    all_callers: dict[str, BundlePPtrSummary] = dict(target_summaries)
+    if extra_dependent_summaries:
+        for name, summary in extra_dependent_summaries.items():
+            all_callers.setdefault(name, summary)
+
+    edges_checked = 0
+    total_pptrs = 0
+    errors: list[str] = []
+
+    for caller_name in sorted(all_callers.keys()):
+        caller = all_callers[caller_name]
+        for ext_cab, ref_pids in sorted(caller.external_refs.items()):
+            target = cab_to_target.get(ext_cab)
+            if target is None or target.bundle_name == caller.bundle_name:
+                continue
+            edges_checked += 1
+            total_pptrs += len(ref_pids)
+            missing = sorted(ref_pids - target.own_path_ids)
+            if missing:
+                errors.append(
+                    f"{caller.bundle_name} -> {target.bundle_name} ({ext_cab}): "
+                    f"{len(missing)}/{len(ref_pids)} missing m_PathID(s) (sample={missing[:5]})"
+                )
+
+    if errors:
+        raise VerificationError(
+            f"Cross-bundle PPtr integrity check FAILED ({len(errors)} broken edge(s)):\n  - "
+            + "\n  - ".join(errors)
+        )
+    return edges_checked, total_pptrs

@@ -16,13 +16,17 @@ from .manifest import ResolvedAssetState
 from .packager import BuiltTargetRecord, resolve_cdn_base_chain, resolve_cdn_file_ref, write_release_outputs
 from .surgical_delta import SSPATCH_MAGIC, apply_sspatch1, build_sspatch1
 from .unity_fs import (
+    BundlePPtrSummary,
     compute_unity_bundle_crc32,
     export_texture_png,
+    inspect_bundle_dependencies,
+    inspect_bundle_pptrs,
+    inspect_platform_manifest_rdeps,
     inspect_textures,
     patch_bundle_textures,
     rewrite_l2d_noncen_to_cen,
 )
-from .verifier import VerificationError, VerificationResult, verify_built_bundle
+from .verifier import VerificationError, VerificationResult, verify_built_bundle, verify_cross_bundle_references
 
 
 @dataclass(frozen=True)
@@ -120,7 +124,8 @@ def _process_one_candidate(
     out_dir: Path,
     preview_dir: Path | None,
     run_negative_test: bool,
-) -> tuple[BuiltTargetRecord | None, BundlePlan]:
+    foreign_based_bundles: set[str] | None = None,
+) -> tuple[BuiltTargetRecord | None, BundlePlan, BundlePPtrSummary | None]:
     cn_bytes = cdn.fetch_latest_asset(cn_snap, cand.name)
     foreign_bytes = cdn.fetch_latest_asset(foreign_snap, cand.name)
 
@@ -129,6 +134,13 @@ def _process_one_candidate(
     cn_ref = resolve_cdn_file_ref(cn_snap, cand.name)
     foreign_ref = resolve_cdn_file_ref(foreign_snap, cand.name)
     foreign_direct = bool(foreign_ref is not None and foreign_ref.direct_static)
+
+    matched_foreign_deps: list[str] = []
+    if foreign_based_bundles:
+        for dep in inspect_bundle_dependencies(cn_bytes):
+            dep_fn = dep if dep.endswith(".unity3d") else f"{dep}.unity3d"
+            if dep_fn in foreign_based_bundles:
+                matched_foreign_deps.append(dep_fn)
 
     plan, foreign_raw_by_pid = analyze_bundle_pair(
         name=cand.name,
@@ -139,10 +151,11 @@ def _process_one_candidate(
         policy=policy,
         prefer_alias_when_safe=(mode == "proxy-delta"),
         foreign_direct_static=foreign_direct,
+        foreign_base_dependencies=matched_foreign_deps or None,
     )
 
     if plan.strategy == "skip":
-        return None, plan
+        return None, plan, None
 
     official_md5 = hashlib.md5(cn_bytes).hexdigest()
     official_sha256 = hashlib.sha256(cn_bytes).hexdigest()
@@ -153,6 +166,7 @@ def _process_one_candidate(
     # single direct URL (`direct_static=True`), do NOT process or write any local file — only record alias in DB!
     if mode in ("proxy", "proxy-delta") and plan.strategy == "reuse_foreign" and foreign_direct:
         assert foreign_ref is not None
+        pptr_summary = inspect_bundle_pptrs(cand.name, foreign_bytes)
         verification = VerificationResult(
             bundle_name=cand.name,
             strategy="reuse_foreign",
@@ -183,7 +197,7 @@ def _process_one_candidate(
             plan=plan,
             verification=verification,
         )
-        return record, plan
+        return record, plan, pptr_summary
 
     # Synthesize target bundle bytes (using surgical block-preserving UnityFS repack!)
     if plan.strategy == "patch_textures":
@@ -217,6 +231,7 @@ def _process_one_candidate(
         built_bytes=built_bytes,
         run_negative_test=run_negative_test,
     )
+    pptr_summary = inspect_bundle_pptrs(cand.name, built_bytes)
 
     post_md5 = hashlib.md5(built_bytes).hexdigest()
     post_sha256 = hashlib.sha256(built_bytes).hexdigest()
@@ -279,6 +294,7 @@ def _process_one_candidate(
                 base_chain=base_chain,
             ),
             plan,
+            pptr_summary,
         )
 
     rel_dir = Path("overlays") if mode == "proxy" else Path("data") / "full"
@@ -314,7 +330,7 @@ def _process_one_candidate(
         plan=plan,
         verification=verification,
     )
-    return record, plan
+    return record, plan, pptr_summary
 
 
 def run_build_pipeline(
@@ -341,39 +357,55 @@ def run_build_pipeline(
 
     built_targets: list[BuiltTargetRecord] = []
     skipped_plans: list[BundlePlan] = []
+    target_pptrs: dict[str, BundlePPtrSummary] = {}
+    foreign_based_bundles: set[str] = set()
     neg_tested_once = False
 
-    log(f"[3/4] Processing {len(scan.candidates)} candidates (mode={mode}, workers={workers})...")
+    # Process Live2D families first so dependent 2D/AVG/Disc bundles can see which L2D targets
+    # switched to a Foreign-based SerializedFile (`rewrite_l2d_cen` / `reuse_foreign`) and stay
+    # aligned on the same Foreign `m_PathID` space.
+    l2d_families = {"char_l2d", "npc_l2d", "disc_l2d"}
+    phase1 = [c for c in scan.candidates if c.family in l2d_families]
+    phase2 = [c for c in scan.candidates if c.family not in l2d_families]
+    total_cands = len(scan.candidates)
+    first_neg_name = next(
+        (c.name for c in phase2 if c.family in ("icon", "ui_gachacover_cover")),
+        None,
+    )
 
-    if workers <= 1:
-        for idx, cand in enumerate(scan.candidates, 1):
-            do_neg = negative_test_mode == "all" or (
-                negative_test_mode == "first" and not neg_tested_once and cand.family in ("icon", "ui_gachacover_cover")
+    log(f"[3/4] Processing {total_cands} candidates (mode={mode}, workers={workers}, phase1_l2d={len(phase1)}, phase2_rest={len(phase2)})...")
+
+    done = 0
+
+    def _record_result(cand: CandidateAsset, rec: BuiltTargetRecord | None, plan: BundlePlan, pptr: BundlePPtrSummary | None) -> None:
+        nonlocal done, neg_tested_once
+        done += 1
+        if rec is not None:
+            built_targets.append(rec)
+            if pptr is not None:
+                target_pptrs[rec.name] = pptr
+            if rec.strategy in ("rewrite_l2d_cen", "reuse_foreign"):
+                foreign_based_bundles.add(rec.name)
+            if rec.verification.negative_test_passed and rec.strategy == "patch_textures":
+                neg_tested_once = True
+            tag = {"alias": "ALIAS ", "delta": "DELTA ", "local": "LOCAL "}[rec.action]
+            log(
+                f"      [{done}/{total_cands}] {tag} {cand.layer:2s} {cand.name:<38s} "
+                f"({rec.strategy}, {rec.verification.summary})"
             )
-            rec, plan = _process_one_candidate(
-                cdn, scan.cn_snapshot, scan.foreign_snapshot, cand, policy, mode, out_dir, preview_dir, do_neg
-            )
-            if rec is not None:
-                built_targets.append(rec)
-                if rec.verification.negative_test_passed and rec.strategy == "patch_textures":
-                    neg_tested_once = True
-                tag = {"alias": "ALIAS ", "delta": "DELTA ", "local": "LOCAL "}[rec.action]
-                log(
-                    f"      [{idx}/{len(scan.candidates)}] {tag} {cand.layer:2s} {cand.name:<38s} "
-                    f"({rec.strategy}, {rec.verification.summary})"
+        else:
+            skipped_plans.append(plan)
+            log(f"      [{done}/{total_cands}] SKIP   {cand.layer:2s} {cand.name:<38s} ({plan.reason})")
+
+    def _run_phase(cands: list[CandidateAsset], known_foreign_deps: set[str] | None) -> None:
+        if not cands:
+            return
+        if workers <= 1:
+            for cand in cands:
+                do_neg = negative_test_mode == "all" or (
+                    negative_test_mode == "first" and not neg_tested_once and cand.family in ("icon", "ui_gachacover_cover")
                 )
-            else:
-                skipped_plans.append(plan)
-                log(f"      [{idx}/{len(scan.candidates)}] SKIP   {cand.layer:2s} {cand.name:<38s} ({plan.reason})")
-    else:
-        first_neg_name = next(
-            (c.name for c in scan.candidates if c.family in ("icon", "ui_gachacover_cover")),
-            None,
-        )
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            fut_map = {
-                pool.submit(
-                    _process_one_candidate,
+                rec, plan, pptr = _process_one_candidate(
                     cdn,
                     scan.cn_snapshot,
                     scan.foreign_snapshot,
@@ -382,25 +414,58 @@ def run_build_pipeline(
                     mode,
                     out_dir,
                     preview_dir,
-                    negative_test_mode == "all" or (negative_test_mode == "first" and cand.name == first_neg_name),
-                ): cand
-                for cand in scan.candidates
-            }
-            done = 0
-            for fut in as_completed(fut_map):
-                done += 1
-                cand = fut_map[fut]
-                rec, plan = fut.result()
-                if rec is not None:
-                    built_targets.append(rec)
-                    tag = {"alias": "ALIAS ", "delta": "DELTA ", "local": "LOCAL "}[rec.action]
-                    log(
-                        f"      [{done}/{len(scan.candidates)}] {tag} {cand.layer:2s} {cand.name:<38s} "
-                        f"({rec.strategy}, {rec.verification.summary})"
-                    )
-                else:
-                    skipped_plans.append(plan)
-                    log(f"      [{done}/{len(scan.candidates)}] SKIP   {cand.layer:2s} {cand.name:<38s} ({plan.reason})")
+                    do_neg,
+                    foreign_based_bundles=known_foreign_deps,
+                )
+                _record_result(cand, rec, plan, pptr)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                fut_map = {
+                    pool.submit(
+                        _process_one_candidate,
+                        cdn,
+                        scan.cn_snapshot,
+                        scan.foreign_snapshot,
+                        cand,
+                        policy,
+                        mode,
+                        out_dir,
+                        preview_dir,
+                        negative_test_mode == "all" or (negative_test_mode == "first" and cand.name == first_neg_name),
+                        known_foreign_deps,
+                    ): cand
+                    for cand in cands
+                }
+                for fut in as_completed(fut_map):
+                    cand = fut_map[fut]
+                    rec, plan, pptr = fut.result()
+                    _record_result(cand, rec, plan, pptr)
+
+    _run_phase(phase1, None)
+    _run_phase(phase2, set(foreign_based_bundles))
+
+    # Cross-bundle PPtr integrity gate: verify EVERY cross-bundle PPtr targeting any built bundle
+    # (including non-routed CN bundles that depend on a Foreign-based built bundle in `{plat}.unity3d`).
+    extra_dep_pptrs: dict[str, BundlePPtrSummary] = {}
+    plat_code = PLATFORMS[platform][0]
+    manifest_bundle_name = f"{plat_code}.unity3d"
+    if not only_patterns and manifest_bundle_name in scan.cn_snapshot.assets and foreign_based_bundles:
+        manifest_bundle_bytes = cdn.fetch_latest_asset(scan.cn_snapshot, manifest_bundle_name)
+        rdeps_map = inspect_platform_manifest_rdeps(manifest_bundle_bytes)
+        built_names = set(target_pptrs.keys())
+        unbuilt_dependents: set[str] = set()
+        for f_name in foreign_based_bundles:
+            for dep_fn in rdeps_map.get(f_name, ()):
+                if dep_fn not in built_names and dep_fn in scan.cn_snapshot.assets:
+                    unbuilt_dependents.add(dep_fn)
+        for dep_fn in sorted(unbuilt_dependents):
+            dep_bytes = cdn.fetch_latest_asset(scan.cn_snapshot, dep_fn)
+            dep_pptr = inspect_bundle_pptrs(dep_fn, dep_bytes)
+            if dep_pptr is not None:
+                extra_dep_pptrs[dep_fn] = dep_pptr
+
+    edges_checked, pptrs_checked = verify_cross_bundle_references(target_pptrs, extra_dep_pptrs)
+    log(f"      Cross-bundle PPtr gate passed: {edges_checked} edge(s), {pptrs_checked:,} PPtr(s) verified (0 dangling).")
 
     log(f"[4/4] Writing routes.db, proxy-routes.json & build-report.json (mode={mode}) and verifying...")
     paths = write_release_outputs(

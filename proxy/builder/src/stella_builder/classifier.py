@@ -158,6 +158,7 @@ def analyze_bundle_pair(
     policy: BuildPolicy,
     prefer_alias_when_safe: bool = False,
     foreign_direct_static: bool = False,
+    foreign_base_dependencies: list[str] | set[str] | None = None,
 ) -> tuple[BundlePlan, dict[int, bytes]]:
     """
     Inspect a CN vs Foreign bundle pair and determine the exact build strategy, authorized
@@ -398,7 +399,47 @@ def analyze_bundle_pair(
         )
 
     # 2c. Story (`char_avg_2d_*`) & Static 2D (`char_2d_*`, `npc_2d_*`, `disc_*`):
-    # Guard against `char_avg_2d_avg1_139`: all common textures are ALREADY identical AND CN has extra textures!
+    # Critical cross-bundle PPtr invariant:
+    # If this bundle depends on ANY bundle replaced with a Foreign-based bundle (e.g. a
+    # `char_l2d_*` / `disc_l2d_*` built via `rewrite_l2d_cen`), keeping a CN-based SerializedFile
+    # (`skip` or `patch_textures`) breaks 100% of cross-bundle `PPtr(m_FileID, m_PathID)` refs
+    # into the Foreign Live2D CAB (e.g. blank characters / Cubism NullReferenceExceptions).
+    if foreign_base_dependencies:
+        dep_list = sorted(foreign_base_dependencies)
+        cn_paths = set(inspect_container_paths(cn_bytes))
+        foreign_paths = set(inspect_container_paths(foreign_bytes))
+        missing_paths = sorted(cn_paths - foreign_paths)
+        exceptions = [
+            ExceptionNote(
+                kind="missing_container_path",
+                subject=mp,
+                detail="CN container path absent in Foreign bundle promoted for cross-bundle PPtr consistency",
+            )
+            for mp in missing_paths
+        ]
+        return (
+            BundlePlan(
+                name=name,
+                family=family,
+                layer=layer,
+                strategy="reuse_foreign",
+                reason=f"dependent_on_foreign_bundle:{','.join(dep_list)}",
+                exceptions=exceptions,
+                stats={
+                    "cn_textures": len(cn_tex),
+                    "foreign_textures": len(f_tex),
+                    "same": same_count,
+                    "diff_pairs": len(diff_triples),
+                    "cn_only": len(cn_only),
+                    "foreign_only": len(f_only),
+                    "foreign_dependencies": dep_list,
+                    "missing_cn_paths": len(missing_paths),
+                },
+            ),
+            f_raw,
+        )
+
+    # Guard against `char_avg_2d_avg1_111/112/149`: all common textures are ALREADY identical AND CN has extra textures!
     if not diff_triples and not f_only:
         exceptions = []
         if cn_only:

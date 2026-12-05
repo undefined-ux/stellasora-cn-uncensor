@@ -179,46 +179,126 @@ def _rewrite_asset_line(line: str, routes: dict[str, dict[str, Any]]) -> str:
     return f"{rebuilt}\r" if line.endswith("\r") else rebuilt
 
 
-def _rewrite_patch_manifest(original: str, routes: dict[str, dict[str, Any]]) -> tuple[str, int, int]:
+def _rewrite_patch_manifest(
+    original: str,
+    routes: dict[str, dict[str, Any]],
+    patch_ver: int = 0,
+    is_latest_patch: bool = False,
+) -> tuple[str, int, int, list[str]]:
+    """
+    Rewrite a CN incremental patch manifest (`p_k_m.ss_<plat>.mani`):
+    - On intermediate patches (`k < K`): strip `p_k_u.<routed>` BSDIFF40 directives (since `p_K_m`
+      always executes last and delivers full `p_K_n.<routed>` bundles with client-side MD5 dedup),
+      and rewrite existing `p_k_n.<routed>` lines to target MD5/size.
+    - On the latest patch (`k == K`): convert `p_K_u.<routed>` to full `p_K_n.<routed>|md5|size|0|N`,
+      rewrite existing `p_K_n.<routed>` lines, AND inject `p_K_n.<routed>` directives for every
+      routed asset present in `p_K_m` that wasn't already covered (ensuring INTL-only updates and
+      builder strategy changes are always synced during OTA).
+
+    Returns `(rewritten_text, patch_count, total_patch_bytes, emitted_new_patch_targets)`.
+    """
+    lines = original.split("\n")
+    has_crlf = any(ln.endswith("\r") for ln in lines)
+    eol_cr = "\r" if has_crlf else ""
+
+    present_assets: set[str] = set()
+    deleted_assets: set[str] = set()
+    for line in lines:
+        stripped = line.rstrip("\r")
+        if not stripped:
+            continue
+        if stripped.startswith("$BIN_DIFF_PATCH_FILE:"):
+            spec = stripped[len("$BIN_DIFF_PATCH_FILE:") :]
+            parts = spec.split("|")
+            m = PATCH_ASSET_RE.match(parts[0]) if parts else None
+            if m and m.group(2).lower() == "d":
+                deleted_assets.add(m.group(3))
+            continue
+        if stripped.startswith("$"):
+            continue
+        sep = stripped.find("|")
+        if sep > 0:
+            present_assets.add(stripped[:sep])
+
     out: list[str] = []
     patch_count = 0
     total_patch_bytes = 0
+    emitted_new_targets: set[str] = set()
+    last_header_idx = -1
 
-    for line in original.split("\n"):
+    for line in lines:
         stripped = line.rstrip("\r")
         if stripped.startswith("$BIN_DIFF_PATCH_FILE:"):
             spec = stripped[len("$BIN_DIFF_PATCH_FILE:") :]
             parts = spec.split("|")
             patch_name = parts[0] if parts else ""
             m = PATCH_ASSET_RE.match(patch_name)
+            p_num = int(m.group(1)) if m else patch_ver
             op_char = m.group(2).lower() if m else ""
             target_name = m.group(3) if m else ""
             route = routes.get(target_name) if target_name else None
 
             if route is not None:
+                target = route["target"]
+                target_md5 = str(target["md5"]).lower()
+                target_size = int(target["size"])
                 if op_char == "u":
-                    # Strip CN binary-diff directive; client uses pre-built full bundle directly
+                    if is_latest_patch and p_num > 0:
+                        if target_name not in emitted_new_targets:
+                            rebuilt = f"$BIN_DIFF_PATCH_FILE:p_{p_num}_n.{target_name}|{target_md5}|{target_size}|0|N"
+                            out.append(f"{rebuilt}\r" if line.endswith("\r") else rebuilt)
+                            last_header_idx = len(out) - 1
+                            emitted_new_targets.add(target_name)
+                            patch_count += 1
+                            total_patch_bytes += target_size
                     continue
                 if op_char == "n":
-                    target = route["target"]
+                    if target_name in emitted_new_targets:
+                        continue
                     if len(parts) >= 3:
-                        parts[1] = str(target["md5"]).lower()
-                        parts[2] = str(target["size"])
+                        parts[1] = target_md5
+                        parts[2] = str(target_size)
                     rebuilt = "$BIN_DIFF_PATCH_FILE:" + "|".join(parts)
                     out.append(f"{rebuilt}\r" if line.endswith("\r") else rebuilt)
+                    last_header_idx = len(out) - 1
+                    emitted_new_targets.add(target_name)
                     patch_count += 1
-                    total_patch_bytes += int(target["size"])
+                    total_patch_bytes += target_size
                     continue
 
             out.append(line)
+            last_header_idx = len(out) - 1
             patch_count += 1
             if len(parts) >= 3 and parts[2].isdigit():
                 total_patch_bytes += int(parts[2])
             continue
 
+        if stripped.startswith("$"):
+            out.append(line)
+            last_header_idx = len(out) - 1
+            continue
+
         out.append(_rewrite_asset_line(line, routes))
 
-    return "\n".join(out), patch_count, total_patch_bytes
+    if is_latest_patch and patch_ver > 0:
+        injected_lines: list[str] = []
+        for name in sorted(routes.keys()):
+            if name in emitted_new_targets or name in deleted_assets or name not in present_assets:
+                continue
+            target = routes[name]["target"]
+            target_md5 = str(target["md5"]).lower()
+            target_size = int(target["size"])
+            injected_lines.append(
+                f"$BIN_DIFF_PATCH_FILE:p_{patch_ver}_n.{name}|{target_md5}|{target_size}|0|N{eol_cr}"
+            )
+            emitted_new_targets.add(name)
+            patch_count += 1
+            total_patch_bytes += target_size
+        if injected_lines:
+            insert_at = last_header_idx + 1
+            out[insert_at:insert_at] = injected_lines
+
+    return "\n".join(out), patch_count, total_patch_bytes, sorted(emitted_new_targets)
 
 
 def _rewrite_main_manifest(
@@ -315,15 +395,23 @@ def export_worker_bundle(
     patch_ver = cn_snapshot.base_manifest.bin_diff_patch_ver
     patch_stats: dict[int, tuple[int, int]] = {}
     rendered_manifests: dict[str, bytes] = {}
+    emitted_patch_new_by_ver: dict[int, list[str]] = {}
 
     for k in range(1, patch_ver + 1):
         p_name = f"p_{k}_m.{main_mani_name}"
         raw = cn_snapshot.raw_manifests.get(p_name)
         if raw is None:
             continue
-        text, p_count, p_bytes = _rewrite_patch_manifest(raw.decode("utf-8"), routes)
+        text, p_count, p_bytes, emitted_new = _rewrite_patch_manifest(
+            raw.decode("utf-8"),
+            routes,
+            patch_ver=k,
+            is_latest_patch=(k == patch_ver),
+        )
         patch_stats[k] = (p_count, p_bytes)
         rendered_manifests[p_name] = text.encode("utf-8")
+        if emitted_new:
+            emitted_patch_new_by_ver[k] = emitted_new
 
     # 2. Pre-rewrite main manifest & optional add manifest
     main_text = _rewrite_main_manifest(
@@ -383,6 +471,20 @@ def export_worker_bundle(
         extra_index[idx_name] = IndexedFile(filename=idx_name, folder=entry.folder, checksum=target_md5)
         if target_name not in updated_index:
             extra_index[target_name] = IndexedFile(filename=target_name, folder=entry.folder, checksum=target_md5)
+
+    # Ensure every synthetic/converted `p_k_n.<name>` emitted in rewritten patch manifests exists in `/meta/<plat>.html`
+    for k, target_names in emitted_patch_new_by_ver.items():
+        patch_mani_entry = updated_index.get(f"p_{k}_m.{main_mani_name}")
+        fallback_folder = patch_mani_entry.folder if patch_mani_entry is not None else ""
+        for target_name in target_names:
+            route = routes.get(target_name)
+            if route is None:
+                continue
+            target_md5 = str(route["target"]["md5"]).lower()
+            p_new_name = f"p_{k}_n.{target_name}"
+            base_entry = updated_index.get(p_new_name) or updated_index.get(target_name) or extra_index.get(target_name)
+            folder = base_entry.folder if base_entry is not None else fallback_folder
+            extra_index[p_new_name] = IndexedFile(filename=p_new_name, folder=folder, checksum=target_md5)
     updated_index.update(extra_index)
 
     cn_key = REGIONS["cn"].index_key

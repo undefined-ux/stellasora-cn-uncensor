@@ -181,6 +181,100 @@ def inspect_container_paths(bundle_bytes: bytes) -> list[str]:
     return paths
 
 
+def inspect_bundle_dependencies(bundle_bytes: bytes) -> list[str]:
+    """Return all bundle dependency names from `AssetBundle.m_Dependencies`."""
+    env = UnityPy.load(bundle_bytes)
+    deps: list[str] = []
+    for obj in env.objects:
+        if obj.type.name == "AssetBundle":
+            ab = obj.read()
+            deps.extend(str(d) for d in getattr(ab, "m_Dependencies", []) or [])
+    return deps
+
+
+def inspect_platform_manifest_rdeps(manifest_bundle_bytes: bytes) -> dict[str, list[str]]:
+    """
+    Parse the platform AssetBundleManifest bundle (e.g. `and.unity3d` / `win.unity3d`) and return
+    a reverse-dependency map `{target_filename: [dependent_filenames]}` (all `.unity3d` suffixed).
+    """
+    env = UnityPy.load(manifest_bundle_bytes)
+    rdeps: dict[str, set[str]] = {}
+    for obj in env.objects:
+        if obj.type.name != "AssetBundleManifest":
+            continue
+        tree = obj.read_typetree()
+        names = {int(idx): str(name) for idx, name in tree.get("AssetBundleNames", [])}
+        infos = {int(idx): info for idx, info in tree.get("AssetBundleInfos", [])}
+        for idx, bname in names.items():
+            info = infos.get(idx)
+            if not info:
+                continue
+            dep_fn = bname if bname.endswith(".unity3d") else f"{bname}.unity3d"
+            for dep_idx in info.get("AssetBundleDependencies", []):
+                target_name = names.get(int(dep_idx))
+                if not target_name:
+                    continue
+                target_fn = target_name if target_name.endswith(".unity3d") else f"{target_name}.unity3d"
+                rdeps.setdefault(target_fn, set()).add(dep_fn)
+    return {k: sorted(v) for k, v in rdeps.items()}
+
+
+@dataclass(frozen=True)
+class BundlePPtrSummary:
+    """Compact cross-bundle PPtr summary for a single AssetBundle's SerializedFile."""
+
+    bundle_name: str
+    cab_name: str
+    own_path_ids: frozenset[int]
+    external_refs: dict[str, frozenset[int]]  # external CAB-* name -> referenced m_PathIDs
+
+
+def _collect_external_pptrs(node, externals: list, out: dict[str, set[int]]) -> None:
+    if isinstance(node, dict):
+        if "m_FileID" in node and "m_PathID" in node:
+            fid = int(node["m_FileID"])
+            if 0 < fid <= len(externals):
+                ext_path = str(getattr(externals[fid - 1], "path", ""))
+                if ext_path.startswith("archive:/"):
+                    parts = ext_path.split("/")
+                    if len(parts) >= 2 and parts[1]:
+                        out.setdefault(parts[1], set()).add(int(node["m_PathID"]))
+            return
+        for v in node.values():
+            _collect_external_pptrs(v, externals, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_external_pptrs(item, externals, out)
+
+
+def inspect_bundle_pptrs(bundle_name: str, bundle_bytes: bytes) -> BundlePPtrSummary | None:
+    """
+    Inspect a UnityFS bundle's primary SerializedFile (`CAB-*`) and return its own object
+    `m_PathID` set together with every external `archive:/CAB-...` `m_PathID` it references.
+    """
+    env = UnityPy.load(bundle_bytes)
+    for cab_name, sf in env.file.files.items():
+        if not hasattr(sf, "objects"):
+            continue
+        own_pids = frozenset(int(pid) for pid in sf.objects.keys())
+        externals = list(getattr(sf, "externals", []) or [])
+        ext_refs: dict[str, set[int]] = {}
+        if externals:
+            for obj in sf.objects.values():
+                try:
+                    tree = obj.read_typetree()
+                except Exception:
+                    continue
+                _collect_external_pptrs(tree, externals, ext_refs)
+        return BundlePPtrSummary(
+            bundle_name=bundle_name,
+            cab_name=str(cab_name),
+            own_path_ids=own_pids,
+            external_refs={k: frozenset(v) for k, v in ext_refs.items()},
+        )
+    return None
+
+
 def inspect_object_multiset(bundle_bytes: bytes) -> Counter[tuple[str, str]]:
     """
     Compute multiset of `(class_name, sha256(raw_serialized_data))` for all non-AssetBundle
