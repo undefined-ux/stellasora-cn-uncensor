@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 
 import { folderIndexShard, handleRequest, parseResourcePath, resetCachesForTest } from "../src/index.ts";
 
@@ -34,6 +34,24 @@ function makeFakeR2Bucket(store) {
 }
 
 describe("Zero-CPU Cloudflare Worker Router", () => {
+  let suiteOriginalFetch;
+  let unexpectedFetches;
+
+  beforeEach(() => {
+    suiteOriginalFetch = globalThis.fetch;
+    unexpectedFetches = [];
+    globalThis.fetch = async (input) => {
+      const urlStr = typeof input === "string" ? input : input?.url ?? String(input);
+      unexpectedFetches.push(urlStr);
+      throw new Error(`Unexpected live network fetch in unit test: ${urlStr}`);
+    };
+  });
+
+  afterEach(() => {
+    globalThis.fetch = suiteOriginalFetch;
+    assert.deepEqual(unexpectedFetches, [], "Unit tests must remain offline and never call unmocked fetch()");
+  });
+
   it("parses all supported game CDN request path formats", () => {
     const hash = "73787d6612412a5fcc174839413f276d";
     assert.deepEqual(parseResourcePath(`/res/and/140/${hash}/icon-0.unity3d`), {
@@ -115,6 +133,7 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
     assert.equal(statusResp.status, 200);
     const statusJson = await statusResp.json();
     assert.equal(statusJson.ready, true);
+    assert.equal(statusJson.assetsSource, "r2://and/worker-manifest.json");
     assert.equal(statusJson.summary.totalFullAssets, 1);
 
     const metaResp = await handleRequest(new Request("https://router.example/meta/and.html"), env);
@@ -615,6 +634,101 @@ describe("Zero-CPU Cloudflare Worker Router", () => {
       assert.equal(rStaleV2.status, 200);
       assert.equal(rStaleV2.headers.get("ETag"), `"${v2Md5}"`);
       assert.equal(await rStaleV2.text(), "IMMUTABLE_V2_DATA");
+    } finally {
+      globalThis.fetch = originalFetch;
+      Date.now = originalNow;
+    }
+  });
+
+  it("prioritizes R2 v2 over R2 v1 and retains cached R2 v2 if R2 v2 transiently disappears", async () => {
+    resetCachesForTest();
+    const v2Md5 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const v1Md5 = "ffffffffffffffffffffffffffffffff";
+    const v2Bytes = new TextEncoder().encode("R2_V2_BUNDLE");
+    const v1Bytes = new TextEncoder().encode("R2_V1_BUNDLE");
+
+    const v2Manifest = {
+      schema: 2,
+      mode: "prerendered-full",
+      platform: "and",
+      built_at_utc: "2026-12-05T08:00:00Z",
+      cn: { gameVersion: "2.2.0", baseResVer: "1", latestResVer: "14", patchCount: 14, totalManifestAssets: 1 },
+      foreign: { region: "intl", gameVersion: "2.2.0", baseResVer: "1", latestResVer: "12", patchCount: 12, totalManifestAssets: 1 },
+      summary: { totalFullAssets: 1, totalFullBytes: v2Bytes.byteLength, prerenderedManifests: 0, metaIndexBytes: 0 },
+      manifests: [],
+      routes: {
+        "icon-0.unity3d": {
+          r2Key: `data/full/${v2Md5.slice(0, 12)}--icon-0.unity3d`,
+          flatName: `asset--${v2Md5.slice(0, 12)}--icon-0.unity3d`,
+          md5: v2Md5,
+          size: v2Bytes.byteLength,
+        },
+      },
+    };
+    const v1Manifest = {
+      schema: 1,
+      mode: "prerendered-full",
+      platform: "and",
+      built_at_utc: "2026-12-04T09:00:00Z",
+      cn: { gameVersion: "2.2.0", baseResVer: "1", latestResVer: "14", patchCount: 14, totalManifestAssets: 1 },
+      foreign: { region: "intl", gameVersion: "2.2.0", baseResVer: "1", latestResVer: "12", patchCount: 12, totalManifestAssets: 1 },
+      summary: { totalFullAssets: 1, totalFullBytes: v1Bytes.byteLength, prerenderedManifests: 0, metaIndexBytes: 0 },
+      manifests: [],
+      routes: {
+        "icon-0.unity3d": {
+          r2Key: "data/full/icon-0.unity3d",
+          md5: v1Md5,
+          size: v1Bytes.byteLength,
+        },
+      },
+    };
+
+    const store = new Map([
+      ["and/worker-manifest-v2.json", new TextEncoder().encode(JSON.stringify(v2Manifest))],
+      ["and/worker-manifest.json", new TextEncoder().encode(JSON.stringify(v1Manifest))],
+      [`and/data/full/${v2Md5.slice(0, 12)}--icon-0.unity3d`, v2Bytes],
+      ["and/data/full/icon-0.unity3d", v1Bytes],
+    ]);
+
+    const originalFetch = globalThis.fetch;
+    const originalNow = Date.now;
+    let fakeNow = 1_700_000_000_000;
+    Date.now = () => fakeNow;
+
+    let originV2Fetches = 0;
+    globalThis.fetch = async (input) => {
+      const urlStr = typeof input === "string" ? input : input.url;
+      if (urlStr.endsWith("/worker-manifest-v2.json")) {
+        originV2Fetches++;
+        return new Response("not found", { status: 404 });
+      }
+      throw new Error(`Unexpected origin fetch: ${urlStr}`);
+    };
+
+    try {
+      const env = {
+        PATCH_BUCKET: makeFakeR2Bucket(store),
+        ASSETS_BASE_URL: "https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/worker-{platform}-latest",
+        CACHE_TTL_SECONDS: "120",
+      };
+
+      // 1. Both R2 v2 and R2 v1 exist -> loads R2 v2 without touching origin
+      const r1 = await handleRequest(new Request("https://router.example/and/icon-0.unity3d"), env);
+      assert.equal(r1.status, 200);
+      assert.equal(r1.headers.get("X-Router-Action"), "r2-full-patch");
+      assert.equal(r1.headers.get("ETag"), `"${v2Md5}"`);
+      assert.equal(await r1.text(), "R2_V2_BUNDLE");
+      assert.equal(originV2Fetches, 0);
+
+      // 2. R2 v2 temporarily disappears after TTL while R2 v1 still exists and origin v2 is 404 ->
+      //    retains cached v2 instead of downgrading to R2 v1
+      store.delete("and/worker-manifest-v2.json");
+      fakeNow += 121_000;
+      const r2 = await handleRequest(new Request("https://router.example/and/icon-0.unity3d"), env);
+      assert.equal(r2.status, 200);
+      assert.equal(r2.headers.get("ETag"), `"${v2Md5}"`);
+      assert.equal(await r2.text(), "R2_V2_BUNDLE");
+      assert.equal(originV2Fetches, 1);
     } finally {
       globalThis.fetch = originalFetch;
       Date.now = originalNow;

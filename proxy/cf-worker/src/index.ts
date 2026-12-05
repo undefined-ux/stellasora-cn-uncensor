@@ -326,45 +326,47 @@ async function checkCircuitBreaker(
   return null;
 }
 
-async function tryFetchManifestFile(
+async function tryFetchR2Manifest(
   env: Env,
   platform: string,
+  filename: string,
+): Promise<{ doc: WorkerManifest; source: string } | null> {
+  if (!env.PATCH_BUCKET) return null;
+  const key = `${getPlatformPrefix(env, platform)}/${filename}`;
+  try {
+    const obj = await env.PATCH_BUCKET.get(key);
+    if (obj) {
+      const doc = (await obj.json()) as WorkerManifest;
+      return { doc, source: `r2://${key}` };
+    }
+  } catch {
+    // Fall back to GitHub Release origin if R2 read/parse fails
+  }
+  return null;
+}
+
+async function tryFetchOriginManifest(
   assetsBase: string | null,
   filename: string,
 ): Promise<{ doc: WorkerManifest; source: string } | null> {
-  if (env.PATCH_BUCKET) {
-    const key = `${getPlatformPrefix(env, platform)}/${filename}`;
-    try {
-      const obj = await env.PATCH_BUCKET.get(key);
-      if (obj) {
-        const doc = (await obj.json()) as WorkerManifest;
-        return { doc, source: `r2://${key}` };
-      }
-    } catch {
-      // Fall back to GitHub Release origin if R2 read/parse fails
+  if (!assetsBase) return null;
+  const manifestUrl = `${assetsBase}/${filename}`;
+  try {
+    const resp = await fetch(manifestUrl, {
+      headers: { "User-Agent": "stellasora-cf-router/2.2" },
+      redirect: "follow",
+      cf: {
+        cacheEverything: true,
+        cacheTtlByStatus: { "200-299": 60, "400-599": 0 },
+      },
+    } as RequestInit);
+    if (resp.ok) {
+      const doc = (await resp.json()) as WorkerManifest;
+      return { doc, source: manifestUrl };
     }
+  } catch {
+    // Fall through cleanly
   }
-
-  if (assetsBase) {
-    const manifestUrl = `${assetsBase}/${filename}`;
-    try {
-      const resp = await fetch(manifestUrl, {
-        headers: { "User-Agent": "stellasora-cf-router/2.2" },
-        redirect: "follow",
-        cf: {
-          cacheEverything: true,
-          cacheTtlByStatus: { "200-299": 60, "400-599": 0 },
-        },
-      } as RequestInit);
-      if (resp.ok) {
-        const doc = (await resp.json()) as WorkerManifest;
-        return { doc, source: manifestUrl };
-      }
-    } catch {
-      // Fall through cleanly
-    }
-  }
-
   return null;
 }
 
@@ -377,13 +379,25 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
   }
 
   const assetsBase = getAssetsBaseUrl(env, platform);
+  const hasCachedV2 = Boolean(cached && cached.doc !== null && (cached.doc.schema ?? 1) >= 2);
+  let fetched: { doc: WorkerManifest; source: string } | null = null;
 
-  // 1. Prefer dedicated schema v2 manifest (`worker-manifest-v2.json`)
-  let fetched = await tryFetchManifestFile(env, platform, assetsBase, V2_MANIFEST_FILENAME);
+  // 1. Prioritize R2 when PATCH_BUCKET is bound (prefer schema v2; fall back to R2 legacy v1 unless holding cached v2)
+  if (env.PATCH_BUCKET) {
+    fetched = await tryFetchR2Manifest(env, platform, V2_MANIFEST_FILENAME);
+    if (!fetched && !hasCachedV2) {
+      fetched = await tryFetchR2Manifest(env, platform, LEGACY_MANIFEST_FILENAME);
+    }
+  }
 
-  // 2. If v2 manifest is transiently unavailable (e.g. during GitHub --clobber cutover) and we already
+  // 2. Fall back to remote origin (GitHub Release), preferring dedicated schema v2 manifest
+  if (!fetched) {
+    fetched = await tryFetchOriginManifest(assetsBase, V2_MANIFEST_FILENAME);
+  }
+
+  // 3. If v2 manifest is transiently unavailable (e.g. during GitHub --clobber cutover) and we already
   //    hold a known-good v2 manifest, keep serving it (stale-while-error) instead of downgrading to v1.
-  if (!fetched && cached && cached.doc !== null && (cached.doc.schema ?? 1) >= 2) {
+  if (!fetched && hasCachedV2 && cached) {
     const retained: CachedManifest = {
       ...cached,
       expiresAt: now + Math.min(ttlMs, STALE_RETRY_TTL_MS),
@@ -392,9 +406,9 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
     return retained;
   }
 
-  // 3. Fall back to legacy v1 `worker-manifest.json` when v2 has not been published yet
+  // 4. Fall back to remote legacy v1 `worker-manifest.json` when v2 has not been published yet
   if (!fetched) {
-    fetched = await tryFetchManifestFile(env, platform, assetsBase, LEGACY_MANIFEST_FILENAME);
+    fetched = await tryFetchOriginManifest(assetsBase, LEGACY_MANIFEST_FILENAME);
   }
 
   if (fetched) {
@@ -410,7 +424,7 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
     return entry;
   }
 
-  // 4. Preserve last known-good manifest on transient refresh failure with short retry backoff
+  // 5. Preserve last known-good manifest on transient refresh failure with short retry backoff
   if (cached && cached.doc !== null) {
     const retained: CachedManifest = {
       ...cached,
@@ -420,7 +434,7 @@ async function loadWorkerManifest(env: Env, platform: string): Promise<CachedMan
     return retained;
   }
 
-  // 5. Cold-start miss: do not poison the cache so the next request retries immediately once origin recovers
+  // 6. Cold-start miss: do not poison the cache so the next request retries immediately once origin recovers
   return {
     doc: null,
     manifestSet: new Set(),
