@@ -1,0 +1,205 @@
+name: Build Patches and Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target platforms (comma-separated or JSON array from: ios, android, windows)"
+        required: true
+        type: string
+        default: "windows,android,ios"
+      patch_version:
+        description: "Patch version (positive integer)"
+        required: true
+        type: number
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/undefined-ux/stellasora-cn-uncensor/patch-builder:latest
+  CACHE_DIR: .cache/stella-builder
+  RELEASE_TAG: latest
+
+jobs:
+  build-and-release:
+    runs-on: sengi-basic-8-ubuntu-2404
+    permissions:
+      contents: write
+      packages: read
+
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_PATCH_VERSION: ${{ inputs.patch_version }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          raw_platforms = os.environ["INPUT_PLATFORM"].strip()
+          raw_version = os.environ["INPUT_PATCH_VERSION"].strip()
+
+          if not re.fullmatch(r"[1-9][0-9]{0,18}", raw_version) or int(raw_version) >= 2**63:
+              print(f"::error::Invalid patch_version '{raw_version}': expected a positive integer.", file=sys.stderr)
+              sys.exit(1)
+
+          if raw_platforms.startswith("["):
+              try:
+                  parsed = json.loads(raw_platforms)
+              except json.JSONDecodeError as exc:
+                  print(f"::error::Invalid JSON array for platform: {exc}", file=sys.stderr)
+                  sys.exit(1)
+              if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+                  print("::error::platform JSON must be an array of strings.", file=sys.stderr)
+                  sys.exit(1)
+              tokens = parsed
+          else:
+              tokens = re.split(r"[\s,]+", raw_platforms)
+
+          allowed = {
+              "windows": "win",
+              "android": "and",
+              "ios": "ios",
+          }
+
+          selected = []
+          seen = set()
+          for token in tokens:
+              name = token.strip().lower()
+              if not name:
+                  continue
+              if name not in allowed:
+                  print(
+                      f"::error::Unsupported platform '{token}'. Allowed values: ios, android, windows.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if name not in seen:
+                  seen.add(name)
+                  selected.append(name)
+
+          if not selected:
+              print("::error::At least one platform must be specified (ios, android, windows).", file=sys.stderr)
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"platforms={' '.join(selected)}\n")
+              out.write(f"patch_version={raw_version}\n")
+
+          print(f"Validated platforms: {', '.join(selected)}")
+          print(f"Validated patch_version: {raw_version}")
+          PY
+
+      - name: Prepare workspace directories
+        run: mkdir -p "${CACHE_DIR}" out dist
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull patch-builder image
+        run: docker pull "${IMAGE}"
+
+      - name: Build and verify patches
+        env:
+          PLATFORMS: ${{ steps.validate.outputs.platforms }}
+          PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
+        run: |
+          set -euo pipefail
+          WORKERS="$(nproc)"
+          UID_GID="$(id -u):$(id -g)"
+
+          for platform in ${PLATFORMS}; do
+            case "${platform}" in
+              windows) code="win" ;;
+              android) code="and" ;;
+              ios) code="ios" ;;
+              *)
+                echo "::error::Unexpected platform: ${platform}"
+                exit 1
+                ;;
+            esac
+
+            echo "::group::Build patch for ${platform} (${code}) v${PATCH_VERSION}"
+            docker run --rm \
+              --user "${UID_GID}" \
+              -e HOME=/tmp \
+              -v "${PWD}/out:/work/out" \
+              -v "${PWD}/${CACHE_DIR}:/work/cache" \
+              "${IMAGE}" \
+              build \
+                --platform "${code}" \
+                --patch-version "${PATCH_VERSION}" \
+                --out-dir /work/out \
+                --cache-dir /work/cache \
+                --workers "${WORKERS}"
+            echo "::endgroup::"
+
+            echo "::group::Verify patch for ${platform} (${code})"
+            docker run --rm \
+              --user "${UID_GID}" \
+              -e HOME=/tmp \
+              -v "${PWD}/out:/work/out" \
+              "${IMAGE}" \
+              verify /work/out --platform "${code}"
+            echo "::endgroup::"
+          done
+
+      - name: Package platform patches
+        env:
+          PLATFORMS: ${{ steps.validate.outputs.platforms }}
+          PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
+        run: |
+          set -euo pipefail
+          for platform in ${PLATFORMS}; do
+            case "${platform}" in
+              windows) code="win" ;;
+              android) code="and" ;;
+              ios) code="ios" ;;
+            esac
+
+            archive="patch-${platform}.tar.gz"
+            tar -C out -czf "dist/${archive}" "patch/${code}"
+            (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          done
+          ls -lh dist
+
+      - name: Publish to latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PLATFORMS: ${{ steps.validate.outputs.platforms }}
+          PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Latest Patch Build"
+            echo ""
+            echo "- **Patch Version**: \`${PATCH_VERSION}\`"
+            echo "- **Updated Platforms**: \`${PLATFORMS}\`"
+            echo "- **Workflow Run**: [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          } > release-notes.md
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/* --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "Latest Patches" \
+              --notes-file release-notes.md \
+              --latest
+          else
+            gh release create "${RELEASE_TAG}" dist/* \
+              --title "Latest Patches" \
+              --notes-file release-notes.md \
+              --target "${GITHUB_SHA}" \
+              --latest
+          fi
