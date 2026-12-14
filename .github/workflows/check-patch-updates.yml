@@ -1,0 +1,163 @@
+name: Check Patch Updates
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  BUILD_WORKFLOW: build-patch.yml
+
+jobs:
+  check-and-trigger:
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      actions: write
+
+    steps:
+      - name: Check if build-patch workflow is running
+        id: precheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ACTIVE_RUN="$(gh api "repos/${GH_REPO}/actions/workflows/${BUILD_WORKFLOW}/runs?per_page=20" \
+            --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested" or .status == "pending")][0] | if . then "\(.id) (\(.status))" else "" end')"
+          if [ -n "${ACTIVE_RUN}" ]; then
+            echo "build-patch workflow is currently active: run #${ACTIVE_RUN}. Deferring check to next run."
+            echo "busy=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "busy=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository
+        if: steps.precheck.outputs.busy != 'true'
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Read platform versions from latest release
+        if: steps.precheck.outputs.busy != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf patch release-versions.json
+          if gh release download --pattern "versions.json" --output release-versions.json >/dev/null 2>&1; then
+            echo "Loaded versions.json from latest release:"
+            cat release-versions.json
+          else
+            echo "No versions.json found in latest release; treating all platform versions as 0."
+          fi
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          plat_to_code = {
+              "windows": "win",
+              "android": "and",
+              "ios": "ios",
+          }
+          versions = {}
+          src = Path("release-versions.json")
+          if src.is_file():
+              data = json.loads(src.read_text(encoding="utf-8"))
+              raw_platforms = data.get("platforms", {})
+              if isinstance(raw_platforms, dict):
+                  for plat, code in plat_to_code.items():
+                      entry = raw_platforms.get(plat)
+                      if isinstance(entry, dict):
+                          cn_v = entry.get("cn")
+                          intl_v = entry.get("intl")
+                          if isinstance(cn_v, int) and isinstance(intl_v, int) and cn_v > 0 and intl_v > 0:
+                              versions[code] = min(cn_v, intl_v)
+
+          for code in ("win", "and", "ios"):
+              ver = versions.get(code, 0)
+              print(f"[{code}] current release baseline version = {ver}")
+              if ver > 0:
+                  folder = Path("patch") / code
+                  folder.mkdir(parents=True, exist_ok=True)
+                  (folder / f"ss_{code}.mani").write_text(f"$RES_VER:{ver}\n", encoding="utf-8")
+          PY
+
+      - name: Check CN and INTL manifests
+        id: check
+        if: steps.precheck.outputs.busy != 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v python >/dev/null 2>&1; then
+            mkdir -p /tmp/bin
+            ln -sf "$(command -v python3)" /tmp/bin/python
+            export PATH="/tmp/bin:${PATH}"
+          fi
+          if ! python3 -m pip --version >/dev/null 2>&1; then
+            if command -v sudo >/dev/null 2>&1; then
+              sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pip
+            else
+              apt-get update && apt-get install -y --no-install-recommends python3-pip
+            fi
+          fi
+          python3 -m pip install --disable-pip-version-check --quiet --break-system-packages cryptography==50.0.2 httpx==0.29.0
+          bash scripts/check_versions.sh /tmp/patch-plan
+
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          import os
+          from pathlib import Path
+
+          plan_path = Path("/tmp/patch-plan")
+          eligible = {}
+          if plan_path.exists():
+              for line in plan_path.read_text(encoding="utf-8").splitlines():
+                  parts = line.split()
+                  if not parts:
+                      continue
+                  code, cn_ver, intl_ver = parts[0], int(parts[1]), int(parts[2])
+                  eligible[code] = (cn_ver, intl_ver)
+
+          required = ("win", "and", "ios")
+          missing = [c for c in required if c not in eligible]
+          if missing:
+              print(
+                  f"Not all 3 platforms have both CN and INTL newer than latest release; "
+                  f"waiting on: {', '.join(missing)}"
+              )
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("has_updates=false\n")
+              raise SystemExit(0)
+
+          release_ver = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+          print(f"All 3 platforms ready: {eligible} -> triggering patch_version={release_ver}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("has_updates=true\n")
+              out.write(f"patch_version={release_ver}\n")
+          PY
+
+      - name: Trigger build-patch workflow
+        if: steps.precheck.outputs.busy != 'true' && steps.check.outputs.has_updates == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PATCH_VERSION: ${{ steps.check.outputs.patch_version }}
+        run: |
+          set -euo pipefail
+          ACTIVE_RUN="$(gh api "repos/${GH_REPO}/actions/workflows/${BUILD_WORKFLOW}/runs?per_page=20" \
+            --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested" or .status == "pending")][0] | if . then "\(.id) (\(.status))" else "" end')"
+          if [ -n "${ACTIVE_RUN}" ]; then
+            echo "build-patch workflow became active during check: run #${ACTIVE_RUN}. Deferring trigger to next run."
+            exit 0
+          fi
+
+          echo "Dispatching ${BUILD_WORKFLOW} patch_version=${PATCH_VERSION}"
+          gh workflow run "${BUILD_WORKFLOW}" \
+            -f "platform=windows,android,ios" \
+            -f "patch_version=${PATCH_VERSION}"

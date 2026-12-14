@@ -9,9 +9,10 @@ on:
         type: string
         default: "windows,android,ios"
       patch_version:
-        description: "Patch version (positive integer)"
-        required: true
-        type: number
+        description: "Release & patch version in UTC YYYYMMDDHHMM (leave empty to auto-generate)"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}
@@ -21,7 +22,6 @@ env:
   REGISTRY: ghcr.io
   IMAGE: ghcr.io/undefined-ux/stellasora-cn-uncensor/patch-builder:latest
   CACHE_DIR: .cache/stella-builder
-  RELEASE_TAG: latest
 
 jobs:
   build-and-release:
@@ -38,6 +38,7 @@ jobs:
           INPUT_PATCH_VERSION: ${{ inputs.patch_version }}
         run: |
           python3 - <<'PY'
+          from datetime import datetime, timezone
           import json
           import os
           import re
@@ -46,9 +47,23 @@ jobs:
           raw_platforms = os.environ["INPUT_PLATFORM"].strip()
           raw_version = os.environ["INPUT_PATCH_VERSION"].strip()
 
-          if not re.fullmatch(r"[1-9][0-9]{0,18}", raw_version) or int(raw_version) >= 2**63:
-              print(f"::error::Invalid patch_version '{raw_version}': expected a positive integer.", file=sys.stderr)
-              sys.exit(1)
+          if not raw_version:
+              raw_version = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+          else:
+              if not re.fullmatch(r"[0-9]{12}", raw_version):
+                  print(
+                      f"::error::Invalid patch_version '{raw_version}': expected UTC YYYYMMDDHHMM (12 digits).",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              try:
+                  datetime.strptime(raw_version, "%Y%m%d%H%M")
+              except ValueError as exc:
+                  print(
+                      f"::error::Invalid patch_version '{raw_version}': {exc}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
 
           if raw_platforms.startswith("["):
               try:
@@ -94,7 +109,7 @@ jobs:
               out.write(f"patch_version={raw_version}\n")
 
           print(f"Validated platforms: {', '.join(selected)}")
-          print(f"Validated patch_version: {raw_version}")
+          print(f"Validated patch_version (UTC YYYYMMDDHHMM): {raw_version}")
           PY
 
       - name: Prepare workspace directories
@@ -130,7 +145,7 @@ jobs:
                 ;;
             esac
 
-            echo "::group::Build patch for ${platform} (${code}) v${PATCH_VERSION}"
+            echo "::group::Build patch for ${platform} (${code}) ${PATCH_VERSION}"
             docker run --rm \
               --user "${UID_GID}" \
               -e HOME=/tmp \
@@ -142,7 +157,8 @@ jobs:
                 --patch-version "${PATCH_VERSION}" \
                 --out-dir /work/out \
                 --cache-dir /work/cache \
-                --workers "${WORKERS}"
+                --workers "${WORKERS}" \
+              | tee "out/build-${platform}.log"
             echo "::endgroup::"
 
             echo "::group::Verify patch for ${platform} (${code})"
@@ -174,7 +190,7 @@ jobs:
           done
           ls -lh dist
 
-      - name: Publish to latest GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -182,23 +198,96 @@ jobs:
           PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
         run: |
           set -euo pipefail
-          {
-            echo "## Latest Patch Build"
-            echo ""
-            echo "- **Patch Version**: \`${PATCH_VERSION}\`"
-            echo "- **Updated Platforms**: \`${PLATFORMS}\`"
-            echo "- **Workflow Run**: [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
-          } > release-notes.md
+          RELEASE_TAG="${PATCH_VERSION}"
+
+          # Preserve previously recorded platform versions if a partial-platform build runs.
+          rm -f prev-versions.json
+          if gh release download --pattern "versions.json" --output prev-versions.json >/dev/null 2>&1; then
+            echo "Loaded previous versions.json from latest release."
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+
+          release_ver = os.environ["PATCH_VERSION"]
+          built_platforms = os.environ["PLATFORMS"].split()
+
+          merged = {}
+          prev_path = Path("prev-versions.json")
+          if prev_path.is_file():
+              try:
+                  prev = json.loads(prev_path.read_text(encoding="utf-8"))
+                  if isinstance(prev.get("platforms"), dict):
+                      for k, v in prev["platforms"].items():
+                          if k in ("windows", "android", "ios") and isinstance(v, dict):
+                              cn_v = v.get("cn")
+                              intl_v = v.get("intl")
+                              if isinstance(cn_v, int) and isinstance(intl_v, int):
+                                  merged[k] = {"cn": cn_v, "intl": intl_v}
+              except Exception:
+                  pass
+
+          cn_re = re.compile(r"\bCN:\s+.*?latest RES_VER=([0-9]+)")
+          intl_re = re.compile(r"\bINTL:\s+.*?latest RES_VER=([0-9]+)")
+
+          for plat in built_platforms:
+              log_text = Path(f"out/build-{plat}.log").read_text(encoding="utf-8", errors="replace")
+              cn_match = cn_re.search(log_text)
+              intl_match = intl_re.search(log_text)
+              if not cn_match or not intl_match:
+                  print(
+                      f"::error::Failed to parse CN/INTL latest RES_VER from out/build-{plat}.log",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              merged[plat] = {
+                  "cn": int(cn_match.group(1)),
+                  "intl": int(intl_match.group(1)),
+              }
+
+          payload = {
+              "release_version": release_ver,
+              "platforms": {k: merged[k] for k in ("windows", "android", "ios") if k in merged},
+          }
+          Path("dist/versions.json").write_text(
+              json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+
+          lines = [
+              f"## Patch Release {release_ver}",
+              "",
+              f"- **Release Version (UTC)**: `{release_ver}`",
+              f"- **Built Platforms**: `{', '.join(built_platforms)}`",
+              f"- **Workflow Run**: [{os.environ['GITHUB_RUN_ID']}]({os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})",
+              "",
+              "### Platform Resource Versions",
+              "",
+              "| Platform | CN `res_ver` | INTL `res_ver` |",
+              "| --- | --- | --- |",
+          ]
+          for plat in ("windows", "android", "ios"):
+              if plat in payload["platforms"]:
+                  info = payload["platforms"][plat]
+                  lines.append(f"| {plat} | `{info['cn']}` | `{info['intl']}` |")
+
+          Path("release-notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(Path("dist/versions.json").read_text(encoding="utf-8"))
+          PY
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" dist/* --clobber
             gh release edit "${RELEASE_TAG}" \
-              --title "Latest Patches" \
+              --title "Patch ${RELEASE_TAG}" \
               --notes-file release-notes.md \
               --latest
           else
             gh release create "${RELEASE_TAG}" dist/* \
-              --title "Latest Patches" \
+              --title "Patch ${RELEASE_TAG}" \
               --notes-file release-notes.md \
               --target "${GITHUB_SHA}" \
               --latest
