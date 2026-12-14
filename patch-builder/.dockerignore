@@ -1,0 +1,12 @@
+.venv/
+.cache/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+out/
+tests/
+native/target/
+.git/
+.gitignore
+README.md
