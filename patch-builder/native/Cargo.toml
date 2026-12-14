@@ -1,0 +1,15 @@
+[package]
+name = "stella-bsmerge"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "stella_bsmerge"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bzip2 = "0.6"
+md-5 = "0.10"
+pyo3 = { version = "0.27", features = ["abi3-py311"] }
+rayon = "1.11"

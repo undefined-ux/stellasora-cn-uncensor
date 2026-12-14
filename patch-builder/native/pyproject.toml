@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "stella-bsmerge"
+version = "0.2.0"
+requires-python = ">=3.11"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+locked = true
+
+[tool.uv]
+cache-keys = [{ file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "pyproject.toml" }, { file = "src/**/*.rs" }]

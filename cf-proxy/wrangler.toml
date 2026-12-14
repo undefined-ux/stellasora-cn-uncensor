@@ -1,0 +1,18 @@
+name = "stellasora-patch-proxy"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+CNB_BASE_URL = "https://cnb.cool"
+CNB_REPO = "undefined-ux/stellasora-cn-uncensor"
+CNB_BRANCH = "main"
+POINTER_CACHE_TTL = "300"
+LFS_URL_CACHE_TTL = "120"
+# Direct LFS download URL template (bypasses LFS Batch API).
+# Supported placeholders: {base}, {repo}, {branch}, {platform}, {filename}, {sha256}, {size}
+LFS_DIRECT_URL_TEMPLATE = "{base}/{repo}/-/lfs/{sha256}?name={filename}"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+persist = true
