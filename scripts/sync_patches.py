@@ -50,60 +50,64 @@ def sync_patches(
         summary_file.unlink(missing_ok=True)
     plan = read_plan(plan_file) if plan_file is not None else None
     cdn = CdnClient(cache_dir=cache_dir, merge_threads=max(1, workers))
-    print(f"BSDIFF backend: {'Rust / Rayon' if cdn.merger else 'Python'} (workers={workers})")
-    updated: list[dict] = []
-    pending = {}
+    try:
+        print(f"BSDIFF backend: {'Rust / Rayon' if cdn.merger else 'Python'} (workers={workers})")
+        updated: list[dict] = []
+        pending = {}
 
-    for platform in platforms:
-        if plan is not None and platform not in plan:
-            continue
-        published_ver = read_published_version(out_dir, platform)
-        if plan is None:
-            latest_ver = patch_version(cdn.fetch_res_version("cn", platform))
-            intl_ver = patch_version(cdn.fetch_res_version("intl", platform))
-        else:
-            latest_ver, intl_ver, _ = plan[platform]
-        print(f"[{platform}] published={published_ver}, cn={latest_ver}, intl={intl_ver}")
+        for platform in platforms:
+            if plan is not None and platform not in plan:
+                continue
+            published_ver = read_published_version(out_dir, platform)
+            if plan is None:
+                latest_ver = patch_version(cdn.fetch_res_version("cn", platform))
+                intl_ver = patch_version(cdn.fetch_res_version("intl", platform))
+            else:
+                latest_ver, intl_ver, _ = plan[platform]
+            print(f"[{platform}] published={published_ver}, cn={latest_ver}, intl={intl_ver}")
 
-        if min(latest_ver, intl_ver) <= published_ver:
-            print(f"[{platform}] Both regions must be newer, skipping.")
-            continue
+            if min(latest_ver, intl_ver) <= published_ver:
+                print(f"[{platform}] Both regions must be newer, skipping.")
+                continue
 
-        pending[platform] = latest_ver
+            pending[platform] = latest_ver
 
-    print(f"Version checks complete: {len(pending)}/{len(platforms)} platforms need updates.")
-    if dry_run:
-        updated = [{"platform": p, "version": v, "dryRun": True} for p, v in pending.items()]
-    elif pending:
-        parallelism = min(len(pending), max(1, workers))
-        base, extra = divmod(max(1, workers), parallelism)
-        budgets = {p: base + int(i < extra) for i, p in enumerate(pending)}
-        print(f"Parallel build workers: {budgets}")
+        print(f"Version checks complete: {len(pending)}/{len(platforms)} platforms need updates.")
+        if dry_run:
+            updated = [{"platform": p, "version": v, "dryRun": True} for p, v in pending.items()]
+        elif pending:
+            parallelism = min(len(pending), max(1, workers))
+            base, extra = divmod(max(1, workers), parallelism)
+            budgets = {p: base + int(i < extra) for i, p in enumerate(pending)}
+            print(f"Parallel build workers: {budgets}")
 
-        def build(platform: str, out_dir: Path, version: int) -> None:
-            start = perf_counter()
-            status = "failed"
-            try:
-                run_build_pipeline(
-                    platform=platform, out_dir=out_dir, version=version, cache_dir=cache_dir,
-                    cdn=cdn, policy=BuildPolicy(), workers=budgets[platform],
-                    log=lambda line: print(f"[{platform}] {line}"),
-                )
-                status = "ok"
-            finally:
-                elapsed = perf_counter() - start
-                stats = cdn.stats.summary(platform, plan[platform][2] if plan else 0)
-                print(f"[{platform}][metrics] pipeline={status} build_s={elapsed:.2f} {stats}", flush=True)
+            def build(platform: str, out_dir: Path, version: int) -> None:
+                start = perf_counter()
+                status = "failed"
+                try:
+                    run_build_pipeline(
+                        platform=platform, out_dir=out_dir, version=version, cache_dir=cache_dir,
+                        cdn=cdn, policy=BuildPolicy(), workers=budgets[platform],
+                        log=lambda line: print(f"[{platform}] {line}"),
+                    )
+                    status = "ok"
+                finally:
+                    elapsed = perf_counter() - start
+                    stats = cdn.stats.summary(platform, plan[platform][2] if plan else 0)
+                    print(f"[{platform}][metrics] pipeline={status} build_s={elapsed:.2f} {stats}", flush=True)
 
-        start_all = perf_counter()
-        build_site(out_dir, tuple(pending), pending, build, parallelism=parallelism)
-        for platform in pending:
-            start_verify = perf_counter()
-            verified = verify_platform(out_dir / "patch" / platform, platform)
-            print(f"[{platform}][metrics] published_verify_s={perf_counter() - start_verify:.2f}")
-            print(f"[{platform}] verified: {json.dumps(verified, ensure_ascii=False)}")
-            updated.append(verified)
-        print(f"[all][metrics] build_and_verify_wall_s={perf_counter() - start_all:.2f}")
+            start_all = perf_counter()
+            build_site(out_dir, tuple(pending), pending, build, parallelism=parallelism)
+            for platform in pending:
+                start_verify = perf_counter()
+                verified = verify_platform(out_dir / "patch" / platform, platform)
+                print(f"[{platform}][metrics] published_verify_s={perf_counter() - start_verify:.2f}")
+                print(f"[{platform}] verified: {json.dumps(verified, ensure_ascii=False)}")
+                updated.append(verified)
+            print(f"[all][metrics] build_and_verify_wall_s={perf_counter() - start_all:.2f}")
+    finally:
+        if hasattr(cdn, "close"):
+            cdn.close()
 
     if summary_file is not None and updated:
         parts = [f"{item['platform']}={item['version']}" for item in updated]

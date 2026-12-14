@@ -5,20 +5,22 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import hashlib
+import itertools
 import logging
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile
 import threading
 import time
+from typing import Callable, Sequence
 
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import httpx
 
+from .aria2 import Aria2Client, Aria2DownloadSpec
 from .bsdiff import apply_bsdiff4
 from .metrics import TransferStats, source_size
 from .progress import progress
@@ -222,22 +224,99 @@ class _MergeJob:
     checks: list[str]
 
 
+@dataclass
+class DownloadBatchHandle:
+    """Tracks one pre-built batch submitted to aria2 (or httpx fallback)."""
+
+    already_ready: set[str]
+    queued_digests: set[str]
+    gids: list[str]
+    _cancel: Callable[[], None]
+
+    def cancel(self) -> None:
+        self._cancel()
+
+
+@dataclass
+class _InflightDownload:
+    platform: str
+    url: str
+    digest: str
+    started_at: float
+    listeners: list[tuple[Callable[[str], None] | None, Callable[[str, Exception], None] | None]]
+
+
+def _md5_file(path: Path) -> tuple[str, int]:
+    h = hashlib.md5()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
 class CdnClient:
     """Thread-safe CDN downloader & patch-chain reconstructor with local content-addressed cache."""
 
     def __init__(self, cache_dir: Path, timeout: float = 60.0, max_retries: int = 4,
-                 *, merge_threads: int = 1) -> None:
+                 *, merge_threads: int = 1, aria2_concurrent: int = 16) -> None:
         self.cache_dir = cache_dir
         self.timeout = timeout
         self.max_retries = max_retries
         self._local = threading.local()
         self._aria2 = shutil.which("aria2c")
+        self._aria2_concurrent = max(1, int(aria2_concurrent))
+        self._aria2_client: Aria2Client | None = None
+        self._aria2_lock = threading.Lock()
+        self._staging_seq = itertools.count(1)
         self.stats = TransferStats()
         self.merger = Merger(merge_threads) if hasattr(Merger, "merge_many") else None
         # Reconstruction can request raw files. Separate lock pools avoid nested lock cycles.
         self._downloads = [threading.Lock() for _ in range(256)]
         self._reconstructions = {}
         self._lock_table = threading.Lock()
+        self._inflight: dict[str, _InflightDownload] = {}
+        self._inflight_lock = threading.Lock()
+
+    def _get_aria2(self) -> Aria2Client | None:
+        if not self._aria2:
+            return None
+        with self._aria2_lock:
+            if self._aria2_client is None:
+                self._aria2_client = Aria2Client(
+                    self._aria2,
+                    timeout=self.timeout,
+                    max_retries=self.max_retries,
+                    max_concurrent_downloads=self._aria2_concurrent,
+                )
+            return self._aria2_client
+
+    def close(self) -> None:
+        with self._aria2_lock:
+            client = self._aria2_client
+            self._aria2_client = None
+        if client is not None:
+            client.close()
+
+    def __enter__(self) -> CdnClient:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def _staging_dir(self) -> Path:
+        path = self.cache_dir / ".aria2-staging"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _entry_url(self, region: str, platform: str, entry: IndexedFile) -> str:
+        cfg = REGIONS[region]
+        plat_code = PLATFORMS[platform][0]
+        return f"{cfg.base_url}/res/{plat_code}/{entry.folder}/{entry.filename}"
 
     def _client(self) -> httpx.Client:
         cli = getattr(self._local, "client", None)
@@ -265,27 +344,269 @@ class CdnClient:
         raise last_err
 
     def _download(self, url: str) -> bytes:
-        """Delegate segmentation and retries to aria2 when available."""
-        if not self._aria2:
+        """Delegate segmentation and retries to the persistent aria2 daemon when available."""
+        aria2 = self._get_aria2()
+        if aria2 is None:
             return self._get_bytes(url)
 
-        with TemporaryDirectory(prefix="stella-download-") as folder:
-            subprocess.run(
-                [
-                    self._aria2, "--no-conf=true", "--file-allocation=none",
-                    "--split=4", "--max-connection-per-server=4", "--min-split-size=2M",
-                    f"--timeout={max(1, int(self.timeout))}", f"--max-tries={self.max_retries}",
-                    "--retry-wait=2", "--summary-interval=30", "--console-log-level=warn",
-                    "--download-result=hide", f"--dir={folder}", "--out=payload", url,
-                ],
-                check=True,
-            )
-            return (Path(folder) / "payload").read_bytes()
+        staging = self._staging_dir()
+        out_name = f"single-{next(self._staging_seq)}.tmp"
+        dest = staging / out_name
+        done = threading.Event()
+        result_box: list[bytes] = []
+        error_box: list[Exception] = []
+
+        def on_complete(_spec: Aria2DownloadSpec, path: Path) -> None:
+            try:
+                result_box.append(path.read_bytes())
+            finally:
+                path.unlink(missing_ok=True)
+                done.set()
+
+        def on_error(_spec: Aria2DownloadSpec, exc: Exception) -> None:
+            dest.unlink(missing_ok=True)
+            error_box.append(exc)
+            done.set()
+
+        spec = Aria2DownloadSpec(key=out_name, url=url, out_dir=staging, out_name=out_name)
+        aria2.submit_batch([spec], on_complete=on_complete, on_error=on_error)
+        done.wait()
+        if error_box:
+            raise error_box[0]
+        return result_box[0]
 
     def _object_path(self, digest: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", digest):
             raise ValueError(f"Invalid CDN MD5: {digest!r}")
         return self.cache_dir / "objects" / digest[:2] / digest
+
+    def _has_verified_raw(self, region: str, platform: str, entry: IndexedFile) -> bool:
+        if not entry.checksum:
+            return False
+        path = self._object_path(entry.checksum)
+        if path.is_file():
+            return True
+        legacy = self.cache_dir / "raw" / region / platform / f"{entry.filename}.{entry.checksum}"
+        if legacy.is_file():
+            data = legacy.read_bytes()
+            if hashlib.md5(data).hexdigest() == entry.checksum:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    path.hardlink_to(legacy)
+                except OSError:
+                    self._store(entry.checksum, data)
+                return True
+        return False
+
+    def _has_verified_resolved(self, snapshot: RegionSnapshot, name: str) -> bool:
+        state = snapshot.assets[name]
+        digest = state.latest_entry.md5
+        expected_size = state.latest_entry.size
+        path = self._object_path(digest)
+        if path.is_file() and path.stat().st_size == expected_size:
+            return True
+        legacy = self.cache_dir / "resolved" / snapshot.region / snapshot.platform / f"{name}.{digest}"
+        if legacy.is_file() and legacy.stat().st_size == expected_size:
+            data = legacy.read_bytes()
+            if hashlib.md5(data).hexdigest() == digest:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    path.hardlink_to(legacy)
+                except OSError:
+                    self._store(digest, data)
+                return True
+        return False
+
+    def plan_asset_downloads(
+        self,
+        snapshot: RegionSnapshot,
+        name: str,
+    ) -> list[tuple[str, str, IndexedFile]]:
+        """Return uncached raw IndexedFiles required to reconstruct (snapshot, name)."""
+        if self._has_verified_resolved(snapshot, name):
+            return []
+        state = snapshot.assets[name]
+        steps = state.patch_steps
+        if steps and steps[0].op == "N":
+            base = snapshot.index[steps[0].patch_filename]
+            step_iter = steps[1:]
+        else:
+            base = snapshot.index[name]
+            step_iter = steps
+
+        entries: list[IndexedFile] = [base]
+        for st in step_iter:
+            if st.op == "U":
+                patch_entry = snapshot.index.get(st.patch_filename)
+                if patch_entry is None:
+                    raise KeyError(f"Patch file {st.patch_filename!r} missing from CDN index")
+                entries.append(patch_entry)
+            elif st.op == "N":
+                entries.append(snapshot.index[st.patch_filename])
+            elif st.op == "D":
+                raise IOError(f"Asset {name!r} was deleted in patch {st.patch_version}")
+
+        needed: list[tuple[str, str, IndexedFile]] = []
+        for entry in entries:
+            if entry.checksum and not self._has_verified_raw(snapshot.region, snapshot.platform, entry):
+                needed.append((snapshot.region, snapshot.platform, entry))
+        return needed
+
+    def _commit_staged_file(self, digest: str, staging_path: Path, url: str) -> int:
+        actual, size = _md5_file(staging_path)
+        if actual != digest:
+            staging_path.unlink(missing_ok=True)
+            raise IOError(f"MD5 mismatch downloading {url}: got {actual}, expected {digest}")
+        dest = self._object_path(digest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            staging_path.replace(dest)
+        finally:
+            staging_path.unlink(missing_ok=True)
+        return size
+
+    def _finish_inflight_ok(self, digest: str, size: int) -> None:
+        with self._inflight_lock:
+            inflight = self._inflight.pop(digest, None)
+        if inflight is None:
+            return
+        elapsed = max(0.0, time.perf_counter() - inflight.started_at)
+        self.stats.download(inflight.platform, size, elapsed)
+        self.stats.lookup(inflight.platform, "raw", digest, False, size)
+        for on_ready, _ in inflight.listeners:
+            if on_ready is not None:
+                on_ready(digest)
+
+    def _finish_inflight_err(self, digest: str, exc: Exception) -> None:
+        with self._inflight_lock:
+            inflight = self._inflight.pop(digest, None)
+        if inflight is None:
+            return
+        for _, on_err in inflight.listeners:
+            if on_err is not None:
+                on_err(digest, exc)
+
+    def submit_raw_downloads(
+        self,
+        items: Sequence[tuple[str, str, IndexedFile]],
+        *,
+        on_file_ready: Callable[[str], None] | None = None,
+        on_file_error: Callable[[str, Exception], None] | None = None,
+        max_workers: int = 4,
+    ) -> DownloadBatchHandle:
+        """Pre-filter cached/in-flight files, submit remaining items in one batch, and notify via callbacks."""
+        already_ready: set[str] = set()
+        queued_digests: set[str] = set()
+        to_submit: list[tuple[str, str, IndexedFile, str]] = []
+        seen_in_call: set[str] = set()
+
+        for region, platform, entry in items:
+            digest = entry.checksum
+            if not digest or digest in seen_in_call:
+                continue
+            seen_in_call.add(digest)
+            if self._has_verified_raw(region, platform, entry):
+                already_ready.add(digest)
+                continue
+
+            url = self._entry_url(region, platform, entry)
+            with self._inflight_lock:
+                # Re-check cache under lock in case another platform just committed it.
+                if self._object_path(digest).is_file():
+                    already_ready.add(digest)
+                    continue
+                existing = self._inflight.get(digest)
+                if existing is not None:
+                    existing.listeners.append((on_file_ready, on_file_error))
+                    queued_digests.add(digest)
+                    continue
+                self._inflight[digest] = _InflightDownload(
+                    platform=platform,
+                    url=url,
+                    digest=digest,
+                    started_at=time.perf_counter(),
+                    listeners=[(on_file_ready, on_file_error)],
+                )
+                queued_digests.add(digest)
+                to_submit.append((region, platform, entry, url))
+
+        if not to_submit:
+            return DownloadBatchHandle(already_ready=already_ready, queued_digests=queued_digests, gids=[], _cancel=lambda: None)
+
+        aria2 = self._get_aria2()
+        if aria2 is not None:
+            staging = self._staging_dir()
+            specs = [
+                Aria2DownloadSpec(
+                    key=entry.checksum,
+                    url=url,
+                    out_dir=staging,
+                    out_name=f"{next(self._staging_seq):06d}_{entry.checksum}",
+                )
+                for _region, _platform, entry, url in to_submit
+            ]
+
+            def _on_aria2_complete(spec: Aria2DownloadSpec, path: Path) -> None:
+                size = self._commit_staged_file(spec.key, path, spec.url)
+                self._finish_inflight_ok(spec.key, size)
+
+            def _on_aria2_error(spec: Aria2DownloadSpec, exc: Exception) -> None:
+                self._finish_inflight_err(spec.key, exc)
+
+            try:
+                gids = aria2.submit_batch(specs, on_complete=_on_aria2_complete, on_error=_on_aria2_error)
+            except Exception as exc:
+                for spec in specs:
+                    self._finish_inflight_err(spec.key, exc)
+                raise
+
+            return DownloadBatchHandle(
+                already_ready=already_ready,
+                queued_digests=queued_digests,
+                gids=gids,
+                _cancel=lambda: aria2.cancel(gids),
+            )
+
+        # Fallback when aria2c is not installed: background ThreadPoolExecutor over httpx.
+        cancelled = threading.Event()
+        pool = ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="cdn-http-batch")
+        remaining = len(to_submit)
+        rem_lock = threading.Lock()
+
+        def _http_worker(entry: IndexedFile, url: str) -> None:
+            digest = entry.checksum
+            try:
+                if cancelled.is_set():
+                    return
+                data = self._get_bytes(url)
+                actual = hashlib.md5(data).hexdigest()
+                if actual != digest:
+                    raise IOError(f"MD5 mismatch downloading {url}: got {actual}, expected {digest}")
+                self._store(digest, data)
+                self._finish_inflight_ok(digest, len(data))
+            except Exception as exc:
+                self._finish_inflight_err(digest, exc)
+            finally:
+                nonlocal remaining
+                with rem_lock:
+                    remaining -= 1
+                    should_shutdown = remaining == 0
+                if should_shutdown:
+                    pool.shutdown(wait=False)
+
+        for _region, _platform, entry, url in to_submit:
+            pool.submit(_http_worker, entry, url)
+
+        def _cancel_http() -> None:
+            cancelled.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        return DownloadBatchHandle(
+            already_ready=already_ready,
+            queued_digests=queued_digests,
+            gids=[],
+            _cancel=_cancel_http,
+        )
 
     def _cached(self, digest: str, legacy: Path) -> bytes | None:
         path = self._object_path(digest)
@@ -314,7 +635,14 @@ class CdnClient:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def fetch_indexed_file(self, region: str, platform: str, entry: IndexedFile) -> bytes:
+    def fetch_indexed_file(
+        self,
+        region: str,
+        platform: str,
+        entry: IndexedFile,
+        *,
+        record_raw_lookup: bool = True,
+    ) -> bytes:
         if not entry.checksum:
             return self._fetch_uncached(region, platform, entry)
         with self._downloads[hash(entry.checksum) % len(self._downloads)]:
@@ -324,7 +652,8 @@ class CdnClient:
             if data is None:
                 data = self._fetch_uncached(region, platform, entry)
                 self._store(entry.checksum, data)
-            self.stats.lookup(platform, "raw", entry.checksum, hit, len(data))
+            if record_raw_lookup or not hit:
+                self.stats.lookup(platform, "raw", entry.checksum, hit, len(data))
             return data
 
     def _fetch_uncached(self, region: str, platform: str, entry: IndexedFile) -> bytes:
@@ -415,11 +744,18 @@ class CdnClient:
             raw_manifests=raw_manifests,
         )
 
-    def fetch_latest_asset(self, snapshot: RegionSnapshot, name: str) -> bytes:
-        return self.fetch_assets([(snapshot, name)])[0]
+    def fetch_latest_asset(
+        self,
+        snapshot: RegionSnapshot,
+        name: str,
+        *,
+        prefetched_raw: set[str] | None = None,
+    ) -> bytes:
+        return self.fetch_assets([(snapshot, name)], prefetched_raw=prefetched_raw)[0]
 
     def fetch_assets(self, requests: list[tuple[RegionSnapshot, str]],
-                     downloads: ThreadPoolExecutor | None = None) -> list[bytes]:
+                     downloads: ThreadPoolExecutor | None = None,
+                     *, prefetched_raw: set[str] | None = None) -> list[bytes]:
         """Prepare cached files in parallel, then hand independent chains to Rayon together."""
         # Lock only matching content, in a global order across concurrent platform batches.
         digests = [snap.assets[name].latest_entry.md5 for snap, name in requests]
@@ -430,9 +766,9 @@ class CdnClient:
             for guard in guards:
                 locks.enter_context(guard)
             if downloads is None:
-                prepared = [self._prepare(*req) for req in unique.values()]
+                prepared = [self._prepare(*req, prefetched_raw=prefetched_raw) for req in unique.values()]
             else:
-                futures = [downloads.submit(self._prepare_with_progress, *req) for req in unique.values()]
+                futures = [downloads.submit(self._prepare_with_progress, *req, prefetched_raw) for req in unique.values()]
                 prepared = [future.result() for future in futures]
 
             tasks = [item for item in prepared if isinstance(item, _MergeJob)]
@@ -457,14 +793,25 @@ class CdnClient:
                     raise IOError(f"Size mismatch for {snap.region}/{snap.platform}/{name}")
             return [by_digest[d] for d in digests]
 
-    def _prepare_with_progress(self, snapshot: RegionSnapshot, name: str) -> bytes | _MergeJob:
+    def _prepare_with_progress(
+        self,
+        snapshot: RegionSnapshot,
+        name: str,
+        prefetched_raw: set[str] | None = None,
+    ) -> bytes | _MergeJob:
         try:
             progress(f"[{snapshot.platform}/{snapshot.region}] Fetching {name}")
-            return self._prepare(snapshot, name)
+            return self._prepare(snapshot, name, prefetched_raw=prefetched_raw)
         finally:
             progress(None)
 
-    def _prepare(self, snapshot: RegionSnapshot, name: str) -> bytes | _MergeJob:
+    def _prepare(
+        self,
+        snapshot: RegionSnapshot,
+        name: str,
+        *,
+        prefetched_raw: set[str] | None = None,
+    ) -> bytes | _MergeJob:
         state = snapshot.assets[name]
         digest = state.latest_entry.md5
         legacy = self.cache_dir / "resolved" / snapshot.region / snapshot.platform / f"{name}.{digest}"
@@ -481,23 +828,29 @@ class CdnClient:
             base = snapshot.index[name]
             step_iter = steps
 
+        def _fetch_raw(entry: IndexedFile) -> bytes:
+            skip_lookup = prefetched_raw is not None and entry.checksum in prefetched_raw
+            return self.fetch_indexed_file(
+                snapshot.region, snapshot.platform, entry, record_raw_lookup=not skip_lookup
+            )
+
         if (self.merger and step_iter and base.checksum
                 and all(st.op == "U" and snapshot.index[st.patch_filename].checksum for st in step_iter)):
             entries = [base, *(snapshot.index[st.patch_filename] for st in step_iter)]
             paths = []
             for entry in entries:
-                self.fetch_indexed_file(snapshot.region, snapshot.platform, entry)
+                _fetch_raw(entry)
                 paths.append(str(self._object_path(entry.checksum)))
             return _MergeJob(snapshot, name, paths, [st.target_md5 or "" for st in step_iter])
 
-        cur = self.fetch_indexed_file(snapshot.region, snapshot.platform, base)
+        cur = _fetch_raw(base)
 
         for st in step_iter:
             if st.op == "U":
                 patch_entry = snapshot.index.get(st.patch_filename)
                 if patch_entry is None:
                     raise KeyError(f"Patch file {st.patch_filename!r} missing from CDN index")
-                patch_bytes = self.fetch_indexed_file(snapshot.region, snapshot.platform, patch_entry)
+                patch_bytes = _fetch_raw(patch_entry)
                 start = time.perf_counter()
                 cur = apply_bsdiff4(cur, patch_bytes)
                 self.stats.delta(snapshot.platform, time.perf_counter() - start)
@@ -509,7 +862,7 @@ class CdnClient:
                     )
             elif st.op == "N":
                 patch_entry = snapshot.index[st.patch_filename]
-                cur = self.fetch_indexed_file(snapshot.region, snapshot.platform, patch_entry)
+                cur = _fetch_raw(patch_entry)
             elif st.op == "D":
                 raise IOError(f"Asset {name!r} was deleted in patch {st.patch_version}")
 

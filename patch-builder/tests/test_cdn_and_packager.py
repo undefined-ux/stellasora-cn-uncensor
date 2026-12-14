@@ -59,42 +59,56 @@ def test_decode_cdn_index_roundtrip() -> None:
     assert decoded["icon-0.unity3d"].checksum == "af027bc8c9219b941adb1c93cfb6d5be"
 
 
-def test_aria2_checks_content_before_caching(tmp_path, monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda _: "aria2c")
+def test_aria2_checks_content_before_caching(tmp_path):
+    from test_aria2_pipeline import FakeAria2RpcServer
+    from stella_builder.aria2 import Aria2Client
+
+    server = FakeAria2RpcServer()
+    aria2 = Aria2Client(rpc_port=server.port, rpc_secret=server.secret, spawn_process=False)
     cdn = CdnClient(tmp_path)
+    cdn._aria2 = "aria2c"
+    cdn._aria2_client = aria2
     entry = IndexedFile("asset.unity3d", "folder", hashlib.md5(b"valid").hexdigest())
     payloads = iter([b"corrupt", b"valid"])
 
-    def download(args, *, check):
-        assert check and args[0] == "aria2c"
-        folder = next(arg[6:] for arg in args if arg.startswith("--dir="))
-        output = next(arg[6:] for arg in args if arg.startswith("--out="))
-        (Path(folder) / output).write_bytes(next(payloads))
+    def on_add(gid, _url, _path):
+        threading.Timer(0.01, server.complete, args=(gid, next(payloads))).start()
 
-    monkeypatch.setattr("subprocess.run", download)
-    with pytest.raises(IOError, match="MD5 mismatch"):
-        cdn.fetch_indexed_file("cn", "win", entry)
-    assert not list(tmp_path.rglob(entry.checksum))
-    assert cdn.fetch_indexed_file("cn", "win", entry) == b"valid"
-    assert cdn.fetch_indexed_file("cn", "win", entry) == b"valid"
+    server.on_add_uri = on_add
+    try:
+        with pytest.raises(IOError, match="MD5 mismatch"):
+            cdn.fetch_indexed_file("cn", "win", entry)
+        assert not list(tmp_path.rglob(entry.checksum))
+        assert cdn.fetch_indexed_file("cn", "win", entry) == b"valid"
+        assert cdn.fetch_indexed_file("cn", "win", entry) == b"valid"
+    finally:
+        cdn.close()
+        server.close()
 
 
-def test_aria2_failure_discards_partial_file(tmp_path, monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda _: "aria2c")
+def test_aria2_failure_discards_partial_file(tmp_path):
+    from test_aria2_pipeline import FakeAria2RpcServer
+    from stella_builder.aria2 import Aria2Client
+
+    server = FakeAria2RpcServer()
+    aria2 = Aria2Client(rpc_port=server.port, rpc_secret=server.secret, spawn_process=False)
     cdn = CdnClient(tmp_path)
+    cdn._aria2 = "aria2c"
+    cdn._aria2_client = aria2
+    partial_paths: list[Path] = []
 
-    def fail(args, *, check):
-        nonlocal partial
-        folder = next(arg[6:] for arg in args if arg.startswith("--dir="))
-        partial = Path(folder) / "payload"
-        partial.write_bytes(b"partial")
-        raise subprocess.CalledProcessError(3, args)
+    def on_add(gid, _url, out_path):
+        partial_paths.append(out_path)
+        threading.Timer(0.01, lambda: server.fail(gid, partial=b"partial")).start()
 
-    partial = None
-    monkeypatch.setattr("subprocess.run", fail)
-    with pytest.raises(subprocess.CalledProcessError):
-        cdn._download("https://example.test/asset.unity3d")
-    assert partial is not None and not partial.exists()
+    server.on_add_uri = on_add
+    try:
+        with pytest.raises(IOError, match="aria2 download failed"):
+            cdn._download("https://example.test/asset.unity3d")
+        assert partial_paths and not partial_paths[0].exists()
+    finally:
+        cdn.close()
+        server.close()
 
 
 def test_no_aria2_uses_plain_http(tmp_path, monkeypatch):

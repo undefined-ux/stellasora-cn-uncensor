@@ -80,8 +80,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "scan":
         policy = BuildPolicy.from_json(args.policy) if args.policy else BuildPolicy()
-        cdn = CdnClient(cache_dir=args.cache_dir)
-        res = scan_candidates(cdn, args.platform, policy, only_patterns=args.only)
+        with CdnClient(cache_dir=args.cache_dir) as cdn:
+            res = scan_candidates(cdn, args.platform, policy, only_patterns=args.only)
         by_fam: dict[str, int] = {}
         by_layer: dict[str, int] = {}
         for c in res.candidates:

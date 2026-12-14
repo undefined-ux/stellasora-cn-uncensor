@@ -1,19 +1,20 @@
 """Deterministic multi-stage discovery funnel for unknown/unclassified art asset differences."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import fnmatch
 import math
 import json
 from pathlib import Path
 import re
+import threading
 from typing import Any, Callable
 
 from PIL import Image, ImageChops, ImageDraw
 import UnityPy
 
-from .cdn import PLATFORMS, CdnClient, RegionSnapshot
+from .cdn import PLATFORMS, CdnClient, IndexedFile, RegionSnapshot
 from .classifier import classify_bundle_family
 from .unity_fs import TextureInfo, inspect_container_paths, inspect_textures
 
@@ -893,72 +894,156 @@ def run_discover(
     Writes `discover-report.json`, `discover-report.md`, `index.html`, and `triage/**/*.diff.png`.
     """
     cdn = CdnClient(cache_dir=cache_dir)
-    log(f"[1/4] Fetching CN ({platform}) & Foreign ({platform}) CDN indices, patch manifests, and root AssetBundleManifest...")
-    cn_snap = cdn.fetch_snapshot("cn", platform)
-    f_snap = cdn.fetch_snapshot("intl", platform)
+    try:
+        log(f"[1/4] Fetching CN ({platform}) & Foreign ({platform}) CDN indices, patch manifests, and root AssetBundleManifest...")
+        cn_snap = cdn.fetch_snapshot("cn", platform)
+        f_snap = cdn.fetch_snapshot("intl", platform)
 
-    plat_code = PLATFORMS[platform][0]
-    root_bundle_name = f"{plat_code}.unity3d"
-    reverse_deps_map: dict[str, list[str]] = {}
-    if root_bundle_name in cn_snap.assets:
-        root_bytes = cdn.fetch_latest_asset(cn_snap, root_bundle_name)
-        reverse_deps_map = parse_reverse_dependency_graph(root_bytes)
-        log(f"      Parsed {root_bundle_name}: dependency graph covers {len(reverse_deps_map)} referenced bundles")
+        plat_code = PLATFORMS[platform][0]
+        root_bundle_name = f"{plat_code}.unity3d"
+        reverse_deps_map: dict[str, list[str]] = {}
+        if root_bundle_name in cn_snap.assets:
+            root_bytes = cdn.fetch_latest_asset(cn_snap, root_bundle_name)
+            reverse_deps_map = parse_reverse_dependency_graph(root_bytes)
+            log(f"      Parsed {root_bundle_name}: dependency graph covers {len(reverse_deps_map)} referenced bundles")
 
-    candidates: list[tuple[str, str]] = []
-    for name, cn_state in sorted(cn_snap.assets.items()):
-        if is_excluded_non_art_file(name):
-            continue
-        f_state = f_snap.assets.get(name)
-        if f_state is None or cn_state.latest_entry.md5 == f_state.latest_entry.md5:
-            continue
-        fam = classify_bundle_family(name)
-        if art_only:
-            if fam is None and name != "ui_big_sprites.unity3d":
+        candidates: list[tuple[str, str]] = []
+        for name, cn_state in sorted(cn_snap.assets.items()):
+            if is_excluded_non_art_file(name):
                 continue
-        elif not include_known and fam is not None:
-            continue
-        if only_patterns and not any(fnmatch.fnmatch(name, pat) for pat in only_patterns):
-            continue
-        candidates.append((name, cn_state.layer))
+            f_state = f_snap.assets.get(name)
+            if f_state is None or cn_state.latest_entry.md5 == f_state.latest_entry.md5:
+                continue
+            fam = classify_bundle_family(name)
+            if art_only:
+                if fam is None and name != "ui_big_sprites.unity3d":
+                    continue
+            elif not include_known and fam is not None:
+                continue
+            if only_patterns and not any(fnmatch.fnmatch(name, pat) for pat in only_patterns):
+                continue
+            candidates.append((name, cn_state.layer))
 
-    scope_label = (
-        "all art bundles (9 families + ui_big_sprites)"
-        if art_only
-        else ("all diff .unity3d" if include_known else "unknown (non-9-family) diff .unity3d")
-    )
-    log(f"[2/4] Found {len(candidates)} {scope_label} candidates to probe...")
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    triage_dir = (out_dir / "triage") if export_previews else None
-    reports: list[BundleDiscoveryReport] = []
-
-    def work(name: str, layer: str) -> BundleDiscoveryReport:
-        cn_b = cdn.fetch_latest_asset(cn_snap, name)
-        f_b = cdn.fetch_latest_asset(f_snap, name)
-        return probe_unknown_bundle(
-            name=name,
-            layer=layer,
-            cn_bytes=cn_b,
-            foreign_bytes=f_b,
-            reverse_deps=reverse_deps_map.get(name, []),
-            triage_dir=triage_dir,
-            export_previews=export_previews,
+        scope_label = (
+            "all art bundles (9 families + ui_big_sprites)"
+            if art_only
+            else ("all diff .unity3d" if include_known else "unknown (non-9-family) diff .unity3d")
         )
+        log(f"[2/4] Found {len(candidates)} {scope_label} candidates to probe...")
 
-    log(f"[3/4] Running 4-stage deterministic probe (workers={workers})...")
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        fut_map = {pool.submit(work, name, layer): name for name, layer in candidates}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        triage_dir = (out_dir / "triage") if export_previews else None
+        reports: list[BundleDiscoveryReport] = []
+
+        download_items: list[tuple[str, str, IndexedFile]] = []
+        layer_by_name = dict(candidates)
+        cand_pending: dict[str, set[str]] = {}
+        waiters: dict[str, list[str]] = {}
+        for name, _layer in candidates:
+            reqs = [
+                *cdn.plan_asset_downloads(cn_snap, name),
+                *cdn.plan_asset_downloads(f_snap, name),
+            ]
+            digests = {entry.checksum for _, _, entry in reqs if entry.checksum}
+            cand_pending[name] = digests
+            for d in digests:
+                waiters.setdefault(d, []).append(name)
+            download_items.extend(reqs)
+
+        lock = threading.Lock()
+        cond = threading.Condition(lock)
+        dispatched: set[str] = set()
+        active: set[Future] = set()
         done = 0
-        for fut in as_completed(fut_map):
-            done += 1
-            rep = fut.result()
-            reports.append(rep)
-            log(
-                f"      [{done}/{len(candidates)}] {rep.status:<22s} {rep.layer:2s} {rep.name:<40s} "
-                f"revDeps={rep.reverse_dep_count:<3d} suspect={len(rep.suspected_items)} "
-                f"filtered={len(rep.filtered_items)} -> {rep.recommended_action}"
+        total = len(candidates)
+        first_error: BaseException | None = None
+        prefetched: set[str] = set()
+
+        def work(name: str, layer: str) -> BundleDiscoveryReport:
+            cn_b, f_b = cdn.fetch_assets([(cn_snap, name), (f_snap, name)], prefetched_raw=prefetched)
+            return probe_unknown_bundle(
+                name=name,
+                layer=layer,
+                cn_bytes=cn_b,
+                foreign_bytes=f_b,
+                reverse_deps=reverse_deps_map.get(name, []),
+                triage_dir=triage_dir,
+                export_previews=export_previews,
             )
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            def _on_done(name: str, fut: Future) -> None:
+                nonlocal done, first_error
+                try:
+                    rep = fut.result()
+                except BaseException as exc:
+                    with lock:
+                        active.discard(fut)
+                        if first_error is None:
+                            first_error = exc
+                        cond.notify_all()
+                    return
+                with lock:
+                    active.discard(fut)
+                    done += 1
+                    reports.append(rep)
+                    log(
+                        f"      [{done}/{total}] {rep.status:<22s} {rep.layer:2s} {rep.name:<40s} "
+                        f"revDeps={rep.reverse_dep_count:<3d} suspect={len(rep.suspected_items)} "
+                        f"filtered={len(rep.filtered_items)} -> {rep.recommended_action}"
+                    )
+                    if done == total and not active:
+                        cond.notify_all()
+
+            def _dispatch_locked(name: str) -> None:
+                if first_error is not None or cand_pending[name] or name in dispatched:
+                    return
+                dispatched.add(name)
+                fut = pool.submit(work, name, layer_by_name[name])
+                active.add(fut)
+                fut.add_done_callback(lambda f, n=name: _on_done(n, f))
+
+            def _on_ready(digest: str) -> None:
+                with lock:
+                    if first_error is not None:
+                        return
+                    for name in waiters.get(digest, ()):
+                        pending = cand_pending[name]
+                        if digest in pending:
+                            pending.discard(digest)
+                            if not pending:
+                                _dispatch_locked(name)
+
+            def _on_err(digest: str, exc: Exception) -> None:
+                nonlocal first_error
+                with lock:
+                    if first_error is None:
+                        first_error = exc
+                    cond.notify_all()
+
+            handle = cdn.submit_raw_downloads(
+                download_items,
+                on_file_ready=_on_ready,
+                on_file_error=_on_err,
+                max_workers=max(4, workers * 2),
+            )
+            prefetched.update(handle.queued_digests)
+            log(
+                f"[3/4] Running 4-stage deterministic probe (workers={workers}, "
+                f"queued_raw={len(handle.queued_digests)}, cached_raw={len(handle.already_ready)})..."
+            )
+            for d in handle.already_ready:
+                _on_ready(d)
+            with lock:
+                for name, _layer in candidates:
+                    _dispatch_locked(name)
+                while first_error is None and (done < total or active):
+                    cond.wait(timeout=0.5)
+            if first_error is not None:
+                handle.cancel()
+                raise first_error
+    finally:
+        cdn.close()
 
     reports.sort(key=lambda r: (r.status != "cen_strong_signal", r.status != "suspected_unknown_art", r.name))
 

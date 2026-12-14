@@ -1,15 +1,16 @@
 """Build complete, verified PatchResServerUrl bundles for one platform."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import fnmatch
 import hashlib
 from pathlib import Path
+import threading
 from time import perf_counter
 from typing import Callable
 
-from .cdn import PLATFORMS, CdnClient, RegionSnapshot
+from .cdn import PLATFORMS, CdnClient, IndexedFile, RegionSnapshot
 from .classifier import BuildPolicy, BundlePlan, analyze_bundle_pair, classify_bundle_family
 from .manifest import ResolvedAssetState
 from .progress import progress
@@ -231,7 +232,38 @@ def run_build_pipeline(
 ) -> None:
     """Write one platform into a private staging directory."""
     policy = policy or BuildPolicy()
+    owned_cdn = cdn is None
     cdn = cdn or CdnClient(cache_dir=cache_dir, merge_threads=max(1, workers))
+    try:
+        _run_build_pipeline_impl(
+            cdn=cdn,
+            platform=platform,
+            out_dir=out_dir,
+            version=version,
+            policy=policy,
+            only_patterns=only_patterns,
+            workers=workers,
+            export_previews=export_previews,
+            negative_test_mode=negative_test_mode,
+            log=log,
+        )
+    finally:
+        if owned_cdn and hasattr(cdn, "close"):
+            cdn.close()
+
+
+def _run_build_pipeline_impl(
+    cdn: CdnClient,
+    platform: str,
+    out_dir: Path,
+    version: int,
+    policy: BuildPolicy,
+    only_patterns: list[str] | None,
+    workers: int,
+    export_previews: bool,
+    negative_test_mode: str,
+    log: Callable[[str], None],
+) -> None:
     started = perf_counter()
     scan = scan_candidates(cdn, platform, policy, only_patterns=only_patterns, log=log)
     scanned = perf_counter()
@@ -253,13 +285,46 @@ def run_build_pipeline(
     l2d_families = {"char_l2d", "npc_l2d", "disc_l2d"}
     phase1 = [c for c in scan.candidates if c.family in l2d_families]
     phase2 = [c for c in scan.candidates if c.family not in l2d_families]
+    phase1_names = {c.name for c in phase1}
     total_cands = len(scan.candidates)
     first_neg_name = next(
         (c.name for c in phase2 if c.family in ("icon", "ui_gachacover_cover")),
         None,
     )
 
-    log(f"[3/4] Processing {total_cands} candidates (workers={workers}, phase1_l2d={len(phase1)}, phase2_rest={len(phase2)})...")
+    plat_code = PLATFORMS[platform][0]
+    manifest_bundle_name = f"{plat_code}.unity3d"
+    need_manifest_bundle = not only_patterns and manifest_bundle_name in scan.cn_snapshot.assets
+    supports_batch = hasattr(cdn, "plan_asset_downloads") and hasattr(cdn, "submit_raw_downloads")
+
+    # Pre-build the complete raw download list (L2D first, then phase2, then platform manifest bundle)
+    # so aria2 receives all URLs in one batch and drives downstream stages via completion callbacks.
+    download_items: list[tuple[str, str, IndexedFile]] = []
+    cand_by_name: dict[str, CandidateAsset] = {}
+    cand_pending: dict[str, set[str]] = {}
+    waiters: dict[str, list[str]] = {}
+    dispatched: set[str] = set()
+
+    for cand in (*phase1, *phase2):
+        cand_by_name[cand.name] = cand
+        if supports_batch:
+            reqs = [
+                *cdn.plan_asset_downloads(scan.cn_snapshot, cand.name),
+                *cdn.plan_asset_downloads(scan.foreign_snapshot, cand.name),
+            ]
+        else:
+            reqs = []
+        digests = {entry.checksum for _, _, entry in reqs if entry.checksum}
+        cand_pending[cand.name] = digests
+        for d in digests:
+            waiters.setdefault(d, []).append(cand.name)
+        download_items.extend(reqs)
+
+    manifest_pending: set[str] = set()
+    if need_manifest_bundle and supports_batch:
+        m_reqs = cdn.plan_asset_downloads(scan.cn_snapshot, manifest_bundle_name)
+        manifest_pending = {entry.checksum for _, _, entry in m_reqs if entry.checksum}
+        download_items.extend(m_reqs)
 
     done = 0
     progress(f"[{platform}] Processing bundles: {done}/{total_cands} completed")
@@ -283,94 +348,184 @@ def run_build_pipeline(
         else:
             log(f"      [{done}/{total_cands}] SKIP   {cand.layer:2s} {cand.name:<38s} ({plan.reason})")
 
-    def _run_phase(cands: list[CandidateAsset], known_foreign_deps: set[str] | None) -> None:
-        if not cands:
-            return
+    state_lock = threading.Lock()
+    all_done_cond = threading.Condition(state_lock)
+    manifest_ready = threading.Event()
+    if not manifest_pending:
+        manifest_ready.set()
 
-        def process(cand: CandidateAsset, inputs: tuple[bytes, bytes] | None):
-            try:
-                do_neg = negative_test_mode == "all" or (
-                    negative_test_mode == "first" and (
-                        (not neg_tested_once and cand.family in ("icon", "ui_gachacover_cover"))
-                        if workers <= 1 else cand.name == first_neg_name
-                    )
+    phase1_remaining = len(phase1)
+    phase2_released = phase1_remaining == 0
+    phase2_foreign_deps: set[str] = set()
+    ready_phase2: list[CandidateAsset] = []
+    active_futures: set[Future] = set()
+    first_error: BaseException | None = None
+    prefetched_digests: set[str] = set()
+    l2d_done = scanned
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        def _submit_candidate_locked(cand: CandidateAsset, known_foreign_deps: set[str] | None) -> None:
+            if first_error is not None or cand.name in dispatched:
+                return
+            dispatched.add(cand.name)
+            do_neg = negative_test_mode == "all" or (
+                negative_test_mode == "first" and (
+                    (not neg_tested_once and cand.family in ("icon", "ui_gachacover_cover"))
+                    if workers <= 1 else cand.name == first_neg_name
                 )
+            )
+            fut = pool.submit(_run_one, cand, known_foreign_deps, do_neg)
+            active_futures.add(fut)
+            fut.add_done_callback(lambda f, c=cand: _on_worker_done(c, f))
+
+        def _run_one(
+            cand: CandidateAsset,
+            known_foreign_deps: set[str] | None,
+            do_neg: bool,
+        ) -> tuple[PatchBundle | None, BundlePlan, BundlePPtrSummary | None]:
+            try:
+                if hasattr(cdn, "fetch_assets"):
+                    blobs = cdn.fetch_assets(
+                        [(scan.cn_snapshot, cand.name), (scan.foreign_snapshot, cand.name)],
+                        prefetched_raw=prefetched_digests,
+                    )
+                    pair = (blobs[0], blobs[1])
+                else:
+                    pair = None
                 return _process_one_candidate(
                     cdn, scan.cn_snapshot, scan.foreign_snapshot, cand, policy, out_dir,
-                    preview_dir, do_neg, known_foreign_deps, inputs,
+                    preview_dir, do_neg, known_foreign_deps, pair,
                 )
             finally:
                 progress(None)
 
-        def process_batch(pool, batch, blobs):
-            pairs = [(blobs[i], blobs[i + 1]) for i in range(0, len(blobs), 2)] if blobs else [None] * len(batch)
-            if workers <= 1:
-                for cand, pair in zip(batch, pairs, strict=True):
-                    _record_result(cand, *process(cand, pair))
-                return
-            futures = {pool.submit(process, cand, pair): cand for cand, pair in zip(batch, pairs, strict=True)}
-            for fut in as_completed(futures):
-                cand = futures[fut]
-                try:
-                    _record_result(cand, *fut.result())
-                except Exception as exc:
-                    log(f"ERROR {platform}/{cand.name}: {exc!r}")
-                    raise
-
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            if not getattr(cdn, "merger", None):
-                process_batch(pool, cands, None)
+        def _on_worker_done(cand: CandidateAsset, fut: Future) -> None:
+            nonlocal phase1_remaining, phase2_released, phase2_foreign_deps, first_error, l2d_done
+            try:
+                rec, plan, pptr = fut.result()
+            except BaseException as exc:
+                log(f"ERROR {platform}/{cand.name}: {exc!r}")
+                with state_lock:
+                    active_futures.discard(fut)
+                    if first_error is None:
+                        first_error = exc
+                    manifest_ready.set()
+                    all_done_cond.notify_all()
                 return
 
-            # At most one batch of merged bytes can wait behind the active Unity work.
-            batches = iter(_asset_batches(cands))
-            with ThreadPoolExecutor(max_workers=max(1, workers)) as downloads, ThreadPoolExecutor(1) as prefetch:
-                def fetch(batch):
-                    try:
-                        requests = [(snap, cand.name) for cand in batch
-                                    for snap in (scan.cn_snapshot, scan.foreign_snapshot)]
-                        progress(f"[{platform}] Preparing {len(requests)} files from {batch[0].name}")
-                        return cdn.fetch_assets(requests, downloads)
-                    finally:
-                        progress(None)
+            with state_lock:
+                active_futures.discard(fut)
+                _record_result(cand, rec, plan, pptr)
+                if cand.name in phase1_names:
+                    phase1_remaining -= 1
+                    if phase1_remaining == 0:
+                        l2d_done = perf_counter()
+                        phase2_released = True
+                        phase2_foreign_deps = set(foreign_based_bundles)
+                        for ready_cand in ready_phase2:
+                            _submit_candidate_locked(ready_cand, phase2_foreign_deps)
+                        ready_phase2.clear()
+                if done == total_cands and not active_futures:
+                    all_done_cond.notify_all()
 
-                batch = next(batches)
-                future = prefetch.submit(fetch, batch)
-                while batch:
-                    blobs = future.result()
-                    following = next(batches, None)
-                    if following:
-                        future = prefetch.submit(fetch, following)
-                    process_batch(pool, batch, blobs)
-                    del blobs
-                    batch = following
+        def _enqueue_if_ready_locked(cand: CandidateAsset) -> None:
+            if cand_pending[cand.name] or cand.name in dispatched:
+                return
+            if cand.name in phase1_names:
+                _submit_candidate_locked(cand, None)
+            elif phase2_released:
+                _submit_candidate_locked(cand, phase2_foreign_deps)
+            else:
+                ready_phase2.append(cand)
 
-    _run_phase(phase1, None)
-    l2d_done = perf_counter()
-    _run_phase(phase2, set(foreign_based_bundles))
+        def _on_file_ready(digest: str) -> None:
+            with state_lock:
+                if first_error is not None:
+                    return
+                if digest in manifest_pending:
+                    manifest_pending.discard(digest)
+                    if not manifest_pending:
+                        manifest_ready.set()
+                for cand_name in waiters.get(digest, ()):
+                    pending = cand_pending[cand_name]
+                    if digest in pending:
+                        pending.discard(digest)
+                        if not pending:
+                            _enqueue_if_ready_locked(cand_by_name[cand_name])
+
+        def _on_file_error(digest: str, exc: Exception) -> None:
+            nonlocal first_error
+            with state_lock:
+                if first_error is None:
+                    first_error = exc
+                manifest_ready.set()
+                all_done_cond.notify_all()
+
+        if supports_batch:
+            batch_handle = cdn.submit_raw_downloads(
+                download_items,
+                on_file_ready=_on_file_ready,
+                on_file_error=_on_file_error,
+                max_workers=max(4, workers * 2),
+            )
+            prefetched_digests.update(batch_handle.queued_digests)
+            queued_count = len(batch_handle.queued_digests)
+            cached_count = len(batch_handle.already_ready)
+            already_ready = batch_handle.already_ready
+            cancel_batch = batch_handle.cancel
+        else:
+            queued_count = 0
+            cached_count = 0
+            already_ready = set()
+            cancel_batch = lambda: None
+
+        log(
+            f"[3/4] Processing {total_cands} candidates (workers={workers}, phase1_l2d={len(phase1)}, "
+            f"phase2_rest={len(phase2)}, queued_raw={queued_count}, "
+            f"cached_raw={cached_count})..."
+        )
+
+        # Release files that were already cached and candidates with zero pending downloads.
+        for ready_digest in already_ready:
+            _on_file_ready(ready_digest)
+        with state_lock:
+            for cand in (*phase1, *phase2):
+                _enqueue_if_ready_locked(cand)
+
+            while first_error is None and (done < total_cands or active_futures):
+                all_done_cond.wait(timeout=0.5)
+
+        if first_error is not None:
+            cancel_batch()
+            raise first_error
+
     processed = perf_counter()
 
     # Cross-bundle PPtr integrity gate: verify EVERY cross-bundle PPtr targeting any built bundle
     # (including unmodified CN bundles that depend on a Foreign-based built bundle in `{plat}.unity3d`).
     extra_dep_pptrs: dict[str, BundlePPtrSummary] = {}
-    plat_code = PLATFORMS[platform][0]
-    manifest_bundle_name = f"{plat_code}.unity3d"
-    if not only_patterns and manifest_bundle_name in scan.cn_snapshot.assets and foreign_based_bundles:
+    if need_manifest_bundle and foreign_based_bundles:
+        manifest_ready.wait()
+        if first_error is not None:
+            raise first_error
         progress(f"[{platform}] Reading dependencies from {manifest_bundle_name}")
-        manifest_bundle_bytes = cdn.fetch_latest_asset(scan.cn_snapshot, manifest_bundle_name)
+        manifest_bundle_bytes = cdn.fetch_latest_asset(
+            scan.cn_snapshot, manifest_bundle_name, prefetched_raw=prefetched_digests
+        )
         rdeps_map = inspect_platform_manifest_rdeps(manifest_bundle_bytes)
         built_names = set(target_pptrs.keys())
-        unbuilt_dependents: set[str] = set()
-        for f_name in foreign_based_bundles:
-            for dep_fn in rdeps_map.get(f_name, ()):
-                if dep_fn not in built_names and dep_fn in scan.cn_snapshot.assets:
-                    unbuilt_dependents.add(dep_fn)
-        for i, dep_fn in enumerate(sorted(unbuilt_dependents), 1):
-            progress(f"[{platform}] Checking dependency {i}/{len(unbuilt_dependents)} {dep_fn}")
-            dep_bytes = cdn.fetch_latest_asset(scan.cn_snapshot, dep_fn)
-            dep_pptr = inspect_bundle_pptrs(dep_fn, dep_bytes)
-            if dep_pptr is not None:
-                extra_dep_pptrs[dep_fn] = dep_pptr
+        unbuilt_dependents: list[str] = sorted({
+            dep_fn
+            for f_name in foreign_based_bundles
+            for dep_fn in rdeps_map.get(f_name, ())
+            if dep_fn not in built_names and dep_fn in scan.cn_snapshot.assets
+        })
+        if unbuilt_dependents:
+            extra_dep_pptrs.update(
+                _inspect_unbuilt_dependents_batch(
+                    cdn, scan.cn_snapshot, unbuilt_dependents, platform, workers
+                )
+            )
 
     progress(f"[{platform}] Checking cross-bundle references")
     edges_checked, pptrs_checked = verify_cross_bundle_references(target_pptrs, extra_dep_pptrs)
@@ -382,3 +537,103 @@ def run_build_pipeline(
     write_manifest(out_dir, platform, version, client, built_targets)
     log(f"[metrics] scan_s={scanned - started:.2f} l2d_s={l2d_done - scanned:.2f} "
         f"other_bundles_s={processed - l2d_done:.2f} dependencies_and_manifest_s={perf_counter() - processed:.2f}")
+
+
+def _inspect_unbuilt_dependents_batch(
+    cdn: CdnClient,
+    cn_snap: RegionSnapshot,
+    dep_names: list[str],
+    platform: str,
+    workers: int,
+) -> dict[str, BundlePPtrSummary]:
+    """Pre-build and submit all unbuilt dependent downloads in one batch, inspecting each on callback."""
+    download_items: list[tuple[str, str, IndexedFile]] = []
+    dep_pending: dict[str, set[str]] = {}
+    waiters: dict[str, list[str]] = {}
+    for dep_fn in dep_names:
+        reqs = cdn.plan_asset_downloads(cn_snap, dep_fn)
+        digests = {entry.checksum for _, _, entry in reqs if entry.checksum}
+        dep_pending[dep_fn] = digests
+        for d in digests:
+            waiters.setdefault(d, []).append(dep_fn)
+        download_items.extend(reqs)
+
+    results: dict[str, BundlePPtrSummary] = {}
+    lock = threading.Lock()
+    cond = threading.Condition(lock)
+    dispatched: set[str] = set()
+    active: set[Future] = set()
+    done_count = 0
+    total = len(dep_names)
+    first_error: BaseException | None = None
+    prefetched: set[str] = set()
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        def _inspect(dep_fn: str) -> BundlePPtrSummary | None:
+            dep_bytes = cdn.fetch_latest_asset(cn_snap, dep_fn, prefetched_raw=prefetched)
+            return inspect_bundle_pptrs(dep_fn, dep_bytes)
+
+        def _on_done(dep_fn: str, fut: Future) -> None:
+            nonlocal done_count, first_error
+            try:
+                summary = fut.result()
+            except BaseException as exc:
+                with lock:
+                    active.discard(fut)
+                    if first_error is None:
+                        first_error = exc
+                    cond.notify_all()
+                return
+            with lock:
+                active.discard(fut)
+                done_count += 1
+                progress(f"[{platform}] Checking dependency {done_count}/{total} {dep_fn}")
+                if summary is not None:
+                    results[dep_fn] = summary
+                if done_count == total and not active:
+                    cond.notify_all()
+
+        def _dispatch_locked(dep_fn: str) -> None:
+            if first_error is not None or dep_pending[dep_fn] or dep_fn in dispatched:
+                return
+            dispatched.add(dep_fn)
+            fut = pool.submit(_inspect, dep_fn)
+            active.add(fut)
+            fut.add_done_callback(lambda f, name=dep_fn: _on_done(name, f))
+
+        def _on_ready(digest: str) -> None:
+            with lock:
+                if first_error is not None:
+                    return
+                for dep_fn in waiters.get(digest, ()):
+                    pending = dep_pending[dep_fn]
+                    if digest in pending:
+                        pending.discard(digest)
+                        if not pending:
+                            _dispatch_locked(dep_fn)
+
+        def _on_err(digest: str, exc: Exception) -> None:
+            nonlocal first_error
+            with lock:
+                if first_error is None:
+                    first_error = exc
+                cond.notify_all()
+
+        handle = cdn.submit_raw_downloads(
+            download_items,
+            on_file_ready=_on_ready,
+            on_file_error=_on_err,
+            max_workers=max(4, workers * 2),
+        )
+        prefetched.update(handle.queued_digests)
+        for d in handle.already_ready:
+            _on_ready(d)
+        with lock:
+            for dep_fn in dep_names:
+                _dispatch_locked(dep_fn)
+            while first_error is None and (done_count < total or active):
+                cond.wait(timeout=0.5)
+        if first_error is not None:
+            handle.cancel()
+            raise first_error
+    return results
