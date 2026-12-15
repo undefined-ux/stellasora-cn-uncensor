@@ -73,6 +73,42 @@ export function detectDefaultPlatform(userAgent) {
   return "win";
 }
 
+export function findPlatform(platformKey) {
+  const key = String(platformKey || "").toLowerCase();
+  return PLATFORMS.find((p) => p.code === key || p.dir === key || p.verKey === key) || null;
+}
+
+export async function badgeResponse(request, platformKey, { fetchImpl, rawUrl, auth }) {
+  const platform = findPlatform(platformKey);
+  if (!platform) return null;
+
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "public, max-age=60",
+  };
+  if (request.method === "HEAD") return new Response(null, { status: 200, headers });
+
+  const manifest = await fetchManifest(rawUrl(`${platform.dir}/ss_${platform.code}.mani`), auth, fetchImpl).catch(
+    () => ({}),
+  );
+  const message = manifest.version
+    ? manifest.client
+      ? `${manifest.version} (v${manifest.client})`
+      : manifest.version
+    : "unavailable";
+
+  return new Response(
+    JSON.stringify({
+      schemaVersion: 1,
+      label: platform.name,
+      message,
+      color: manifest.version ? "brightgreen" : "lightgrey",
+      cacheSeconds: 300,
+    }),
+    { status: 200, headers },
+  );
+}
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")

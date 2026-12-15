@@ -1,7 +1,8 @@
-import { statusPage } from "./status.js";
+import { badgeResponse, statusPage } from "./status.js";
 export { PatchCheckScheduler } from "./scheduler.js";
 
 const ROUTE_RE = /^\/patch\/(win|and|ios)\/([A-Za-z0-9._-]+)$/;
+const BADGE_ROUTE_RE = /^\/badge\/([A-Za-z]+)$/;
 const PLATFORM_DIR = {
   win: "win",
   and: "android",
@@ -278,6 +279,16 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   }
   if (url.pathname === "/health") {
     return jsonResponse({ ok: true, service: "stellasora-patch-proxy" }, 200);
+  }
+
+  const badgeMatch = BADGE_ROUTE_RE.exec(url.pathname);
+  if (badgeMatch) {
+    const res = await badgeResponse(request, badgeMatch[1], {
+      fetchImpl,
+      rawUrl: (path) => buildRawUrl(env, path),
+      auth: buildAuthHeader(env),
+    });
+    return res || jsonResponse({ error: "Not Found" }, 404);
   }
 
   const route = parsePatchRoute(url.pathname);

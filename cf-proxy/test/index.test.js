@@ -277,3 +277,59 @@ test("homepage selects default tab based on User-Agent", async () => {
   const winHtml = await renderWithUa("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
   assert.match(winHtml, /id="tab-win" checked/);
 });
+
+test("badge endpoint returns Shields.io JSON for valid platforms and 404 for unknown", async () => {
+  const calls = [];
+  const fakeFetch = async (url) => {
+    calls.push(url);
+    if (url.endsWith("win/ss_win.mani")) {
+      return new Response("$RES_VER:2610161421\r\n$CLIENT_VER:2.0.0\r\n");
+    }
+    if (url.endsWith("android/ss_and.mani")) {
+      return new Response("$RES_VER:2610161422\n");
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const winRes = await handleRequest(new Request("https://proxy.example.com/badge/win"), ENV, fakeFetch);
+  assert.equal(winRes.status, 200);
+  assert.deepEqual(await winRes.json(), {
+    schemaVersion: 1,
+    label: "Windows",
+    message: "2610161421 (v2.0.0)",
+    color: "brightgreen",
+    cacheSeconds: 300,
+  });
+
+  const andRes = await handleRequest(new Request("https://proxy.example.com/badge/android"), ENV, fakeFetch);
+  assert.equal(andRes.status, 200);
+  assert.deepEqual(await andRes.json(), {
+    schemaVersion: 1,
+    label: "Android",
+    message: "2610161422",
+    color: "brightgreen",
+    cacheSeconds: 300,
+  });
+
+  const iosRes = await handleRequest(new Request("https://proxy.example.com/badge/ios"), ENV, fakeFetch);
+  assert.equal(iosRes.status, 200);
+  assert.deepEqual(await iosRes.json(), {
+    schemaVersion: 1,
+    label: "iOS",
+    message: "unavailable",
+    color: "lightgrey",
+    cacheSeconds: 300,
+  });
+
+  const headRes = await handleRequest(
+    new Request("https://proxy.example.com/badge/win", { method: "HEAD" }),
+    ENV,
+    fakeFetch,
+  );
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.body, null);
+
+  const unknownRes = await handleRequest(new Request("https://proxy.example.com/badge/linux"), ENV, fakeFetch);
+  assert.equal(unknownRes.status, 404);
+  assert.equal(calls.length, 3);
+});
