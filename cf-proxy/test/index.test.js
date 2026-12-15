@@ -5,7 +5,9 @@ import { appendNameQuery, handleRequest, parseLfsPointer, parsePatchRoute } from
 const ENV = {
   CNB_BASE_URL: "https://cnb.cool",
   CNB_REPO: "undefined-ux/stellasora-cn-uncensor",
-  CNB_BRANCH: "main",
+  CNB_BRANCH: "patch",
+  GITHUB_REPO: "undefined-ux/stellasora-cn-uncensor",
+  GITHUB_WORKFLOW: "build-patch.yml",
 };
 
 const SAMPLE_SHA = "4d74b7bb3a5543476a7c9ad87d7a7c81a1a265f24019eb6bcade049312b3cf9a";
@@ -16,14 +18,43 @@ const SAMPLE_POINTER = [
   "",
 ].join("\n");
 
-test("homepage renders branch versions and latest build without leaking credentials", async () => {
+test("homepage renders GitHub CI status, CN/INTL versions, and platform usage tabs without leaking credentials", async () => {
   const calls = [];
-  const env = { ...ENV, CNB_BRANCH: "release/v2", CNB_TOKEN: "private-secret" };
+  const env = {
+    ...ENV,
+    CNB_BRANCH: "release/v2",
+    CNB_TOKEN: "private-cnb-secret",
+    GITHUB_TOKEN: "private-gh-secret",
+  };
   const page = await handleRequest(new Request("https://proxy.example.com/"), env, async (url, init) => {
     calls.push([url, init.headers?.Authorization]);
-    if (url.includes("/-/build/logs")) {
-      const pipelines = [{ sourceRef: "main", status: "error" }, { sourceRef: "release/v2", status: "success" }];
-      return new Response(`<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({ props: { pageProps: { pipelines } } })}</script>`);
+    if (url.startsWith("https://api.github.com/")) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            {
+              status: "completed",
+              conclusion: "success",
+              html_url: "https://github.com/undefined-ux/stellasora-cn-uncensor/actions/runs/12345",
+              updated_at: "2026-12-15T06:00:00Z",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("versions.json")) {
+      return new Response(
+        JSON.stringify({
+          release_version: "202612150600",
+          platforms: {
+            windows: { cn: 2610161421, intl: 2610161400 },
+            android: { cn: 2610161422, intl: 2610161401 },
+            ios: { cn: 2610161423, intl: 2610161402 },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
     }
     if (url.endsWith("ss_ios.mani")) throw new Error("timeout");
     if (url.endsWith("ss_and.mani")) return new Response("$RES_VER:<script>bad</script>");
@@ -32,14 +63,37 @@ test("homepage renders branch versions and latest build without leaking credenti
   const html = await page.text();
   assert.match(page.headers.get("content-type"), /text\/html/);
   assert.match(html, /构建成功/);
+  assert.match(html, /Release 202612150600/);
   assert.match(html, /2610161421/);
+  assert.match(html, /2610161400/);
   assert.match(html, /2\.0\.0/);
-  assert.equal(html.match(/暂不可用/g).length, 2);
-  assert.doesNotMatch(html, /private-secret|<script>/);
-  assert.deepEqual(calls.filter(([, auth]) => !auth), [
-    ["https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/build/logs?sourceRef=release%2Fv2", undefined],
-  ]);
-  assert.equal(calls.filter(([url]) => url.includes("/raw/release%2Fv2/")).length, 3);
+  assert.match(html, /https:\/\/proxy\.example\.com\/patch/);
+  assert.match(html, /Windows 使用说明/);
+  assert.match(html, /Android 使用说明/);
+  assert.match(html, /iOS 使用说明/);
+  assert.match(html, /ios-mitm-windows-x64\.zip/);
+  assert.match(html, /ios-mitm-macos-arm64\.tar\.gz/);
+  assert.match(html, /ios-mitm-linux-x64\.tar\.gz/);
+  assert.equal(page.headers.get("vary"), "User-Agent");
+  assert.doesNotMatch(html, /private-cnb-secret|private-gh-secret|<script>/);
+  assert.deepEqual(
+    calls.filter(([url]) => url.startsWith("https://api.github.com/")),
+    [
+      [
+        "https://api.github.com/repos/undefined-ux/stellasora-cn-uncensor/actions/workflows/build-patch.yml/runs?per_page=1",
+        "Bearer private-gh-secret",
+      ],
+    ],
+  );
+  assert.deepEqual(
+    calls.filter(([url]) => url.includes("/raw/release%2Fv2/")).map(([url]) => url),
+    [
+      "https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/git/raw/release%2Fv2/versions.json",
+      "https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/git/raw/release%2Fv2/win/ss_win.mani",
+      "https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/git/raw/release%2Fv2/android/ss_and.mani",
+      "https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/git/raw/release%2Fv2/ios/ss_ios.mani",
+    ],
+  );
 });
 
 test("CI failures stay separate from health checks and homepage HEAD", async () => {
@@ -59,14 +113,20 @@ test("parsePatchRoute validates platforms and filenames", () => {
   assert.deepEqual(parsePatchRoute("/patch/win/ss_win.mani"), {
     platform: "win",
     filename: "ss_win.mani",
-    repoPath: "patch/win/ss_win.mani",
+    repoPath: "win/ss_win.mani",
     isManifest: true,
   });
   assert.deepEqual(parsePatchRoute("/patch/and/char_2d_10801.unity3d"), {
     platform: "and",
     filename: "char_2d_10801.unity3d",
-    repoPath: "patch/and/char_2d_10801.unity3d",
+    repoPath: "android/char_2d_10801.unity3d",
     isManifest: false,
+  });
+  assert.deepEqual(parsePatchRoute("/patch/ios/ss_ios.mani"), {
+    platform: "ios",
+    filename: "ss_ios.mani",
+    repoPath: "ios/ss_ios.mani",
+    isManifest: true,
   });
   assert.equal(parsePatchRoute("/patch/win/../secret"), null);
   assert.equal(parsePatchRoute("/patch/linux/ss_linux.mani"), null);
@@ -96,7 +156,7 @@ test("manifest route returns 302 directly to CNB raw URL", async () => {
   assert.equal(res.status, 302);
   assert.equal(
     res.headers.get("Location"),
-    "https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/git/raw/main/patch/win/ss_win.mani",
+    "https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/git/raw/patch/win/ss_win.mani",
   );
   assert.equal(res.headers.get("Cache-Control"), "no-store");
 });
@@ -194,4 +254,26 @@ test("returns 404 when upstream file does not exist and 405 for POST", async () 
     fakeFetch,
   );
   assert.equal(methodNotAllowed.status, 405);
+});
+
+test("homepage selects default tab based on User-Agent", async () => {
+  const noopFetch = async () => new Response("", { status: 404 });
+  const renderWithUa = async (ua) => {
+    const res = await handleRequest(
+      new Request("https://proxy.example.com/", { headers: { "User-Agent": ua } }),
+      ENV,
+      noopFetch,
+    );
+    return await res.text();
+  };
+
+  const iosHtml = await renderWithUa("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)");
+  assert.match(iosHtml, /id="tab-ios" checked/);
+  assert.doesNotMatch(iosHtml, /id="tab-win" checked/);
+
+  const andHtml = await renderWithUa("Mozilla/5.0 (Linux; Android 15; Pixel 9)");
+  assert.match(andHtml, /id="tab-and" checked/);
+
+  const winHtml = await renderWithUa("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+  assert.match(winHtml, /id="tab-win" checked/);
 });

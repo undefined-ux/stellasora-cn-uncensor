@@ -1,6 +1,11 @@
 import { statusPage } from "./status.js";
 
 const ROUTE_RE = /^\/patch\/(win|and|ios)\/([A-Za-z0-9._-]+)$/;
+const PLATFORM_DIR = {
+  win: "win",
+  and: "android",
+  ios: "ios",
+};
 const LFS_VERSION_RE = /^version https:\/\/git-lfs\.github\.com\/spec\/v1$/m;
 const LFS_OID_RE = /^oid sha256:([0-9a-f]{64})$/m;
 const LFS_SIZE_RE = /^size (\d+)$/m;
@@ -19,7 +24,7 @@ export function parsePatchRoute(pathname) {
   return {
     platform,
     filename,
-    repoPath: `patch/${platform}/${filename}`,
+    repoPath: `${PLATFORM_DIR[platform]}/${filename}`,
     isManifest: filename.endsWith(".mani"),
   };
 }
@@ -47,7 +52,7 @@ function repoUrl(env) {
 }
 
 function buildRawUrl(env, repoPath) {
-  const branch = env.CNB_BRANCH || "main";
+  const branch = env.CNB_BRANCH || "patch";
   return `${repoUrl(env)}/-/git/raw/${encodeURIComponent(branch)}/${repoPath}`;
 }
 
@@ -166,7 +171,7 @@ async function fetchLfsPointer(env, route, fetchImpl) {
 async function resolveLfsDownloadUrl(env, route, pointer, fetchImpl) {
   const base = (env.CNB_BASE_URL || "https://cnb.cool").replace(/\/+$/, "");
   const repo = env.CNB_REPO || "undefined-ux/stellasora-cn-uncensor";
-  const branch = env.CNB_BRANCH || "main";
+  const branch = env.CNB_BRANCH || "patch";
 
   if (env.LFS_DIRECT_URL_TEMPLATE) {
     const directUrl = env.LFS_DIRECT_URL_TEMPLATE
@@ -259,8 +264,15 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   const url = new URL(request.url);
   if (url.pathname === "/") {
     return statusPage(request, {
-      fetchImpl, branch: env.CNB_BRANCH || "main", history: new URL(`${repoUrl(env)}/-/build/logs`),
-      rawUrl: (path) => buildRawUrl(env, path), auth: buildAuthHeader(env),
+      fetchImpl,
+      origin: url.origin,
+      cnbRepoUrl: repoUrl(env),
+      iosMitmTag: env.IOS_MITM_TAG || "ios-mitm",
+      githubRepo: env.GITHUB_REPO || "undefined-ux/stellasora-cn-uncensor",
+      githubWorkflow: env.GITHUB_WORKFLOW || "build-patch.yml",
+      githubToken: env.GITHUB_TOKEN || null,
+      rawUrl: (path) => buildRawUrl(env, path),
+      auth: buildAuthHeader(env),
     });
   }
   if (url.pathname === "/health") {

@@ -5,7 +5,10 @@ compatibility_date = "2026-01-01"
 [vars]
 CNB_BASE_URL = "https://cnb.cool"
 CNB_REPO = "undefined-ux/stellasora-cn-uncensor"
-CNB_BRANCH = "main"
+CNB_BRANCH = "patch"
+GITHUB_REPO = "undefined-ux/stellasora-cn-uncensor"
+GITHUB_WORKFLOW = "build-patch.yml"
+IOS_MITM_TAG = "ios-mitm"
 POINTER_CACHE_TTL = "300"
 LFS_URL_CACHE_TTL = "120"
 # Direct LFS download URL template (bypasses LFS Batch API).
