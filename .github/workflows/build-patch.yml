@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       patch_version:
-        description: "Release & patch version in UTC YYYYMMDDHHMM (leave empty to auto-generate)"
+        description: "UTC YYYYMMDDHHMM for patch-<version> (leave empty to auto-generate)"
         required: false
         type: string
         default: ""
@@ -27,43 +27,17 @@ jobs:
       packages: read
 
     steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Validate inputs
         id: validate
         env:
           INPUT_PATCH_VERSION: ${{ inputs.patch_version }}
-        run: |
-          python3 - <<'PY'
-          from datetime import datetime, timezone
-          import os
-          import re
-          import sys
-
-          raw_version = os.environ["INPUT_PATCH_VERSION"].strip()
-
-          if not raw_version:
-              raw_version = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
-          else:
-              if not re.fullmatch(r"[0-9]{12}", raw_version):
-                  print(
-                      f"::error::Invalid patch_version '{raw_version}': expected UTC YYYYMMDDHHMM (12 digits).",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              try:
-                  datetime.strptime(raw_version, "%Y%m%d%H%M")
-              except ValueError as exc:
-                  print(
-                      f"::error::Invalid patch_version '{raw_version}': {exc}",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"patch_version={raw_version}\n")
-
-          print(f"Target platforms: {os.environ['PLATFORMS']}")
-          print(f"Validated patch_version (UTC YYYYMMDDHHMM): {raw_version}")
-          PY
+        run: python3 .github/scripts/patch_release.py validate
 
       - name: Prepare workspace directories
         run: mkdir -p "${CACHE_DIR}" out dist
@@ -124,8 +98,6 @@ jobs:
           done
 
       - name: Package platform patches
-        env:
-          PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
         run: |
           set -euo pipefail
           for platform in ${PLATFORMS}; do
@@ -141,84 +113,16 @@ jobs:
           done
           ls -lh dist
 
+      - name: Generate patch metadata
+        env:
+          PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
+        run: python3 .github/scripts/patch_release.py metadata
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
-        run: |
-          set -euo pipefail
-          RELEASE_TAG="${PATCH_VERSION}"
-
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import re
-          import sys
-
-          release_ver = os.environ["PATCH_VERSION"]
-          built_platforms = os.environ["PLATFORMS"].split()
-
-          platforms_info = {}
-          cn_re = re.compile(r"\bCN:\s+.*?latest RES_VER=([0-9]+)")
-          intl_re = re.compile(r"\bINTL:\s+.*?latest RES_VER=([0-9]+)")
-
-          for plat in built_platforms:
-              log_text = Path(f"out/build-{plat}.log").read_text(encoding="utf-8", errors="replace")
-              cn_match = cn_re.search(log_text)
-              intl_match = intl_re.search(log_text)
-              if not cn_match or not intl_match:
-                  print(
-                      f"::error::Failed to parse CN/INTL latest RES_VER from out/build-{plat}.log",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              platforms_info[plat] = {
-                  "cn": int(cn_match.group(1)),
-                  "intl": int(intl_match.group(1)),
-              }
-
-          payload = {
-              "release_version": release_ver,
-              "platforms": {k: platforms_info[k] for k in ("windows", "android", "ios")},
-          }
-          Path("dist/versions.json").write_text(
-              json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-              encoding="utf-8",
-          )
-
-          lines = [
-              f"## Patch Release {release_ver}",
-              "",
-              f"- **Release Version (UTC)**: `{release_ver}`",
-              f"- **Built Platforms**: `{', '.join(built_platforms)}`",
-              f"- **Workflow Run**: [{os.environ['GITHUB_RUN_ID']}]({os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})",
-              "",
-              "### Platform Resource Versions",
-              "",
-              "| Platform | CN `res_ver` | INTL `res_ver` |",
-              "| --- | --- | --- |",
-          ]
-          for plat in ("windows", "android", "ios"):
-              if plat in payload["platforms"]:
-                  info = payload["platforms"][plat]
-                  lines.append(f"| {plat} | `{info['cn']}` | `{info['intl']}` |")
-
-          Path("release-notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-          print(Path("dist/versions.json").read_text(encoding="utf-8"))
-          PY
-
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" dist/* --clobber
-            gh release edit "${RELEASE_TAG}" \
-              --title "Patch ${RELEASE_TAG}" \
-              --notes-file release-notes.md \
-              --latest
-          else
-            gh release create "${RELEASE_TAG}" dist/* \
-              --title "Patch ${RELEASE_TAG}" \
-              --notes-file release-notes.md \
-              --target "${GITHUB_SHA}" \
-              --latest
-          fi
+          RELEASE_TAG: ${{ steps.validate.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.validate.outputs.release_tag }}
+          IS_LATEST: "true"
+        run: python3 .github/scripts/publish_github.py
