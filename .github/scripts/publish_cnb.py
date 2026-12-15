@@ -2,15 +2,47 @@
 
 import json
 import os
-import re
 import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 def repo_base():
     return "https://api.cnb.cool/" + os.environ["CNB_REPO"].strip("/") + "/-"
+
+
+def curl(label, args, *, data=None, missing_ok=False, upload_size=None):
+    """Inherit stdout and stderr. Keep API JSON and validation fields out of the log."""
+    print(f"{label} ...", flush=True)
+    with TemporaryDirectory() as tmp:
+        body = Path(tmp) / "response.json"
+        stats = Path(tmp) / "transfer.txt"
+        # curl 8.3+ can write machine-readable fields separately from its console output.
+        report = (
+            "\nHTTP %{http_code} | sent %{size_upload} bytes | %{time_total}s\n"
+            "%output{transfer.txt}%{http_code} %{size_upload}"
+        )
+        command = ["curl", "--disable", "--globoff", "--fail", "--proto", "=https", "--write-out", report]
+        if upload_size is None:
+            command += ["--output", str(body)]
+        result = subprocess.run([*command, *args], input=data, cwd=tmp)
+        if result.returncode not in (0, 22):
+            raise RuntimeError(f"{label} failed (curl {result.returncode})")
+        if not stats.is_file():
+            raise RuntimeError(f"{label} missing transfer stats (requires curl 8.3+)")
+        status, sent = stats.read_text(encoding="ascii").split()
+        if missing_ok and status == "404":
+            return None
+        if result.returncode or not status.startswith("2"):
+            raise RuntimeError(f"{label} failed with HTTP {status}")
+        if upload_size is not None:
+            if int(sent) != upload_size:
+                raise RuntimeError(f"{label} sent {sent} of {upload_size} bytes")
+            return None
+        raw = body.read_bytes() if body.exists() else b""
+        return json.loads(raw) if raw.strip() else {}
 
 
 def api(method, url, payload=None, *, missing_ok=False):
@@ -23,8 +55,7 @@ def api(method, url, payload=None, *, missing_ok=False):
         operation = "asset-upload-confirmation"
     label = f"CNB {method} {operation}"
     args = [
-        "curl", "--disable", "--silent", "--fail", "--proto", "=https", "--connect-timeout", "10",
-        "--max-time", "60", "--request", method, "--write-out", "\n%{http_code} %{time_total}",
+        "--connect-timeout", "10", "--max-time", "60", "--request", method,
         "--header", "Accept: application/vnd.cnb.api+json",
         "--header", "Authorization: Bearer " + os.environ["CNB_TOKEN"],
     ]
@@ -34,18 +65,7 @@ def api(method, url, payload=None, *, missing_ok=False):
     if payload is not None:
         args += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
         data = json.dumps(payload).encode()
-    print(f"{label} ...", flush=True)
-    result = subprocess.run([*args, "--url", url], input=data, capture_output=True)
-    if result.returncode not in (0, 22):  # curl --fail still writes the HTTP status for errors
-        raise RuntimeError(f"{label} failed (curl {result.returncode})")
-    body, _, stats = result.stdout.rpartition(b"\n")
-    status, seconds = stats.decode("ascii").split()
-    print(f"{label} -> HTTP {status} ({seconds}s)", flush=True)
-    if missing_ok and status == "404":
-        return None
-    if not status.startswith("2"):
-        raise RuntimeError(f"{label} failed with HTTP {status}")
-    return json.loads(body) if body.strip() else {}
+    return curl(label, [*args, "--url", url], data=data, missing_ok=missing_ok)
 
 
 def upload(endpoint, path):
@@ -58,29 +78,10 @@ def upload(endpoint, path):
     if "ttl" not in urllib.parse.parse_qs(verify.query):
         verify = verify._replace(query=(verify.query + "&ttl=0").lstrip("&"))
     # Use a separate curl request without CNB credentials for the signed storage URL.
-    args = [
-        "curl", "--disable", "--proto", "=https", "--connect-timeout", "15",
-        "--speed-limit", "1024", "--speed-time", "90", "--progress-bar",
-        "--upload-file", str(path), "--output", os.devnull,
-        "--write-out", "%{http_code} %{size_upload} %{time_total}", "--url", info["upload_url"],
-    ]
-    # curl writes a progress bar and diagnostics to the same stream. Only log percentages.
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, errors="replace") as proc:
-        threshold = 10
-        for line in proc.stderr:
-            progress = re.search(r"(\d+(?:\.\d+)?)%\s*$", line)
-            if progress and float(progress[1]) >= threshold:
-                percent = int(float(progress[1]))
-                print(f"PUT {path.name}: {percent}%", flush=True)
-                threshold = (percent // 10 + 1) * 10
-        stats = proc.stdout.read()
-    if proc.returncode:
-        raise RuntimeError(f"CNB upload failed for {path.name} (curl {proc.returncode})")
-    status, sent, seconds = stats.split()
-    print(f"PUT {path.name} -> HTTP {status} ({sent} bytes, {seconds}s)", flush=True)
-    if not status.startswith("2") or int(sent) != size:
-        raise RuntimeError(f"CNB upload failed for {path.name}")
+    curl(f"PUT {path.name}", [
+        "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "90",
+        "--upload-file", str(path.resolve()), "--url", info["upload_url"],
+    ], upload_size=size)
     api("POST", verify.geturl())
 
 
