@@ -10,16 +10,23 @@ def trigger(kind):
     if not os.getenv("CNB_TOKEN"):
         raise SystemExit("Missing CNB_TOKEN")
     repo = os.environ["CNB_REPO"]
+    tag = os.getenv("RELEASE_TAG", "").strip()
+    if kind == "patch":
+        title = f"同步补丁 · {tag}" if tag else "同步最新补丁"
+    elif kind == "ios":
+        title = f"同步 iOS 工具包 · {tag or 'ios-mitm'}"
+    else:
+        raise ValueError("Expected patch or ios")
     env = {
         "SYNC_KIND": kind,
-        "SYNC_TAG": os.getenv("RELEASE_TAG", "").strip(),
+        "SYNC_TAG": tag,
         # Rebuilding the same tag can replace assets without changing their sizes.
         "SYNC_FORCE": "true",
         "SYNC_TARGET": os.environ["CNB_RELEASE_TARGET"],
     }
     try:
         api("POST", repo_base() + "/build/start", {
-            "branch": "master", "event": "api_trigger_sync_release", "env": env,
+            "branch": "master", "event": "api_trigger_sync_release", "title": title, "env": env,
         })
     except CnbHttpError as exc:
         if exc.status == "403":
