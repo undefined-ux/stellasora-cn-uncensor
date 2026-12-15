@@ -16,8 +16,10 @@ from plan_cnb_sync import branch_needed, release_needed
 from publish_cnb import publish, repo_base
 
 SOURCE = "undefined-ux/stellasora-cn-uncensor"
-CURL = ["curl", "--disable", "--fail", "--silent", "--show-error", "--globoff",
+# Leave stderr attached to CI for curl's progress meter, retries and errors.
+CURL = ["curl", "--disable", "--fail", "--globoff",
         "--proto", "=https", "--connect-timeout", "15", "--retry", "3", "--retry-delay", "3"]
+DOWNLOAD_REPORT = "HTTP %{http_code} | received %{size_download} bytes | %{speed_download} B/s | %{time_total}s\n"
 PATCH_ARCHIVES = [f"patch-{platform}.tar.gz" for platform in PLATFORMS]
 IOS_PACKAGES = ["ios-mitm-windows-x64.zip", "ios-mitm-macos-arm64.tar.gz",
                 "ios-mitm-macos-x64.tar.gz", "ios-mitm-linux-x64.tar.gz"]
@@ -25,8 +27,12 @@ IOS_PACKAGES = ["ios-mitm-windows-x64.zip", "ios-mitm-macos-arm64.tar.gz",
 
 def release_page(page, token):
     url = f"https://api.github.com/repos/{SOURCE}/releases?per_page=100&page={page}"
-    # Only request the quota headers. Never log credentials or response bodies.
-    report = "%{http_code}|%header{x-ratelimit-remaining}|%header{x-ratelimit-reset}|%header{retry-after}"
+    print(f"GitHub GET releases page {page} ...", flush=True)
+    # Parse quota fields from stdout only. curl writes the human-readable report to stderr.
+    report = (
+        "%{http_code}|%header{x-ratelimit-remaining}|%header{x-ratelimit-reset}|%header{retry-after}"
+        f"%{{stderr}}\n[releases page {page}] {DOWNLOAD_REPORT}"
+    )
     with TemporaryDirectory() as tmp:
         body = Path(tmp) / "releases.json"
         args = [*CURL, "--max-time", "90", "--url", url, "--output", str(body), "--write-out", report]
@@ -76,14 +82,15 @@ def download(asset, dest):
     if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name)
             or not url.startswith(f"https://github.com/{SOURCE}/releases/download/")):
         raise ValueError(f"Unexpected GitHub asset: {name}")
-    print(f"Downloading {name} ({asset['size']:,} bytes)")
+    print(f"Downloading {name} ({asset['size']:,} bytes)", flush=True)
     started = monotonic()
     subprocess.run([*CURL, "--location", "--retry-all-errors", "--speed-limit", "1024", "--speed-time", "90",
+                    "--write-out", f"%{{stderr}}\n[{name}] {DOWNLOAD_REPORT}",
                     "--output", str(path), "--url", url], check=True)
     if path.stat().st_size != asset["size"]:
         raise ValueError(f"Incomplete download: {name}")
     elapsed = max(monotonic() - started, 0.001)
-    print(f"Downloaded {name} in {elapsed:.1f}s ({asset['size'] / 1048576 / elapsed:.2f} MiB/s)")
+    print(f"Downloaded {name} in {elapsed:.1f}s ({asset['size'] / 1048576 / elapsed:.2f} MiB/s)", flush=True)
     return path
 
 
