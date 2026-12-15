@@ -3,7 +3,6 @@
 import json
 import os
 import subprocess
-import sys
 import urllib.parse
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -136,12 +135,3 @@ def publish(base, meta, assets, latest):
         raise RuntimeError("CNB draft or uploaded asset sizes did not match")
     api("PATCH", endpoint, dict(details, draft=False, make_latest=latest))
     print(f"Published {len(assets)} assets for {tag} on CNB")
-
-
-if __name__ == "__main__":
-    if not os.environ.get("CNB_TOKEN"):
-        raise SystemExit("Missing CNB_TOKEN")
-    base = repo_base() + "/releases"
-    meta = json.loads(Path("release-meta.json").read_text(encoding="utf-8"))
-    files = sorted(p for p in Path(sys.argv[1]).iterdir() if p.is_file())
-    publish(base, meta, files, os.environ["IS_LATEST"])

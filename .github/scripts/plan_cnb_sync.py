@@ -1,11 +1,6 @@
 """Decide which CNB targets need repair before downloading large patch archives."""
 
-import json
-import os
-from pathlib import Path
-
-from patch_release import output
-from publish_cnb import api, repo_base
+from publish_cnb import api
 
 
 def branch_needed(base, branch, tag, versions):
@@ -36,23 +31,3 @@ def release_needed(base, meta):
         return True
     print(f"CNB release {tag} has all {len(meta['assets'])} assets")
     return False
-
-
-def plan():
-    if os.environ["GITHUB_EVENT_NAME"] != "schedule":
-        output(branch="true", release="true")
-        return
-    meta = json.loads(Path("release-meta.json").read_text(encoding="utf-8"))
-    versions = json.loads(Path("github-versions.json").read_text(encoding="utf-8"))
-    tag = meta["tagName"]
-    if versions["release_version"] != tag.removeprefix("patch-"):
-        raise ValueError("GitHub versions.json does not match the selected patch")
-    base = repo_base()
-    branch = branch_needed(base, os.environ["CNB_BRANCH"], tag, versions)
-    release = release_needed(base, meta)
-    print(f"Repair {tag}: branch={branch}, release={release}")
-    output(branch=str(branch).lower(), release=str(release).lower())
-
-
-if __name__ == "__main__":
-    plan()

@@ -1,8 +1,6 @@
-name: Sync Latest Release to CNB Patch Branch and Release
+name: Trigger CNB Patch Sync
 
 on:
-  schedule:
-    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -12,198 +10,24 @@ on:
         default: ""
   workflow_run:
     workflows: ["Build Patches and Publish Release"]
-    types:
-      - completed
-
-env:
-  CNB_HOST: cnb.cool
-  CNB_REPO: ${{ vars.CNB_REPO || 'undefined-ux/stellasora-cn-uncensor' }}
-  CNB_BRANCH: patch
-  CNB_RELEASE_TARGET: ${{ vars.CNB_RELEASE_TARGET || 'master' }}
+    types: [completed]
 
 jobs:
-  sync-cnb-patch:
+  trigger:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    concurrency:
-      group: ${{ github.workflow }}
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
-
     steps:
-      - name: Validate CNB token
-        env:
-          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${CNB_TOKEN}" ]; then
-            echo "::error::Missing required secret CNB_TOKEN."
-            exit 1
-          fi
-
-      - name: Checkout CI scripts
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
 
-      - name: Select published patch
-        id: patch
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            python3 .github/scripts/patch_release.py baseline
-          else
-            python3 .github/scripts/patch_release.py select
-          fi
-
-      - name: Read GitHub release metadata
-        if: steps.patch.outputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          gh release view "$RELEASE_TAG" \
-            --json tagName,name,body,isDraft,isPrerelease,assets > release-meta.json
-          jq -e '(.isDraft or .isPrerelease) | not' release-meta.json
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            gh release download "$RELEASE_TAG" --pattern versions.json --output github-versions.json
-          fi
-
-      - name: Check patch branch and release before downloading archives
-        if: steps.patch.outputs.release_tag != ''
-        id: plan
+      - name: Request CNB pull from GitHub
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-        run: python3 -u .github/scripts/plan_cnb_sync.py
-
-      - name: Ensure Git LFS is available
-        if: steps.plan.outputs.branch == 'true'
-        run: |
-          set -euo pipefail
-          if ! command -v git-lfs >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends git-lfs
-          fi
-          git lfs version
-
-      - name: Download and verify release assets
-        if: steps.plan.outputs.branch == 'true' || steps.plan.outputs.release == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          rm -rf release-assets
-          mkdir -p release-assets
-
-          gh release download "${RELEASE_TAG}" --dir release-assets
-
-          cd release-assets
-          for platform in windows android ios; do
-            archive="patch-${platform}.tar.gz"
-            if [ ! -f "${archive}" ]; then
-              echo "::error::Missing expected release asset: ${archive}"
-              exit 1
-            fi
-            sha256sum --strict --check "${archive}.sha256"
-          done
-          if [ "$RELEASE_TAG" != latest ]; then
-            jq -e --arg version "${RELEASE_TAG#patch-}" '.release_version == $version' versions.json
-          fi
-          ls -lh
-
-      - name: Extract patches and build single-commit LFS branch
-        if: steps.plan.outputs.branch == 'true'
-        env:
-          LATEST_TAG: ${{ steps.patch.outputs.latest_tag }}
-          RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          rm -rf cnb-patch-repo
-          mkdir -p cnb-patch-repo
-          cd cnb-patch-repo
-
-          git init -b "${CNB_BRANCH}"
-          git lfs install --local
-
-          cat <<'EOF' > .gitattributes
-          # Store Unity3D patch bundles in Git LFS; keep manifests and metadata as plain text.
-          *.unity3d filter=lfs diff=lfs merge=lfs -text
-          EOF
-
-          # Archives contain patch/{win,and,ios}/<files>; strip leading 2 components into win/, android/, ios/.
-          declare -A TARGET_DIR=(
-            [windows]="win"
-            [android]="android"
-            [ios]="ios"
-          )
-
-          for platform in windows android ios; do
-            dir="${TARGET_DIR[${platform}]}"
-            mkdir -p "${dir}"
-            tar -xzf "../release-assets/patch-${platform}.tar.gz" --strip-components=2 -C "${dir}"
-            if [ -z "$(ls -A "${dir}")" ]; then
-              echo "::error::Extracted directory '${dir}' is empty."
-              exit 1
-            fi
-          done
-
-          if [ -f "../release-assets/versions.json" ]; then
-            cp "../release-assets/versions.json" ./versions.json
-          fi
-
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$RELEASE_TAG" != "$LATEST_TAG" ]]; then
-            jq -n --arg tag "$RELEASE_TAG" --arg latest "$LATEST_TAG" \
-              '{tag: $tag, latest_tag: $latest}' > .manual-rollback.json
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add .gitattributes
-          git add .
-
-          LFS_COUNT="$(git lfs ls-files | wc -l | tr -d ' ')"
-          echo "Tracked Git LFS files: ${LFS_COUNT}"
-          if [ "${LFS_COUNT}" -eq 0 ]; then
-            echo "::error::Expected Git LFS to track .unity3d files, but git lfs ls-files is empty."
-            exit 1
-          fi
-
-          git commit -m "chore(patch): sync release ${RELEASE_TAG}"
-
-          COMMIT_COUNT="$(git rev-list --count HEAD)"
-          echo "Branch '${CNB_BRANCH}' commit count: ${COMMIT_COUNT}"
-          if [ "${COMMIT_COUNT}" -ne 1 ]; then
-            echo "::error::Expected single-commit history, found ${COMMIT_COUNT} commits."
-            exit 1
-          fi
-
-          for dir in win android ios; do
-            echo "Directory ${dir}/: $(find "${dir}" -type f | wc -l | tr -d ' ') files"
-          done
-
-      - name: Force push squashed patch branch to CNB
-        if: steps.plan.outputs.branch == 'true'
-        env:
-          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-        run: |
-          set -euo pipefail
-          cd cnb-patch-repo
-          git remote add cnb "https://cnb:${CNB_TOKEN}@${CNB_HOST}/${CNB_REPO}.git"
-          git push --force cnb "${CNB_BRANCH}:${CNB_BRANCH}"
-
-      - name: Sync GitHub Release to CNB Release
-        if: steps.plan.outputs.release == 'true'
-        env:
-          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-          IS_LATEST: ${{ steps.patch.outputs.is_latest }}
-        run: python3 -u .github/scripts/publish_cnb.py release-assets
+          CNB_REPO: ${{ vars.CNB_REPO || 'undefined-ux/stellasora-cn-uncensor' }}
+          CNB_RELEASE_TARGET: ${{ vars.CNB_RELEASE_TARGET || 'master' }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 -u .github/scripts/trigger_cnb.py patch

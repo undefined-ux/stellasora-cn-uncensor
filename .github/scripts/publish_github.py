@@ -20,7 +20,9 @@ def publish(tag, title, assets, latest):
     if tag in tags:
         gh("release", "edit", tag, "--draft", *details)
     else:
-        gh("release", "create", tag, "--draft", "--target", os.environ["GITHUB_SHA"], *details)
+        target = os.environ.get("RELEASE_TARGET") or os.environ["GITHUB_SHA"]
+        print(f"Creating draft {tag} targeting {target}", flush=True)
+        gh("release", "create", tag, "--draft", "--target", target, *details)
 
     if not json.loads(gh("release", "view", tag, "--json", "isDraft"))["isDraft"]:
         raise RuntimeError("GitHub release is not a draft, refusing to replace assets")
@@ -39,5 +41,3 @@ if __name__ == "__main__":
     title = os.environ["RELEASE_TITLE"]
     files = sorted(p for p in Path("dist").iterdir() if p.is_file())
     publish(tag, title, files, os.environ["IS_LATEST"])
-    meta = {"tagName": tag, "name": title, "body": Path("release-notes.md").read_text(encoding="utf-8")}
-    Path("release-meta.json").write_text(json.dumps(meta), encoding="utf-8")

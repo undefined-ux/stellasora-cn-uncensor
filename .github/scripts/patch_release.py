@@ -45,18 +45,22 @@ def select_patch(*, allow_empty=False):
         "gh", "api", "--paginate", f"repos/{os.environ['GH_REPO']}/releases?per_page=100",
         "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name",
     ], text=True).splitlines()
+    tag, latest = choose_patch(tags, os.getenv("INPUT_RELEASE_TAG", "").strip(), allow_empty=allow_empty)
+    print(f"Selected patch {tag or '(initial build)'}, latest patch {latest or '(none)'}")
+    output(release_tag=tag, latest_tag=latest, is_latest=str(bool(tag) and tag == latest).lower())
+
+
+def choose_patch(tags, requested, *, allow_empty=False):
     patches = {tag: tag.removeprefix("patch-") for tag in tags}
     patches = {tag: version for tag, version in patches.items() if valid_version(version)}
     latest = max(patches, key=lambda tag: (patches[tag], tag.startswith("patch-")), default="")
-    requested = os.getenv("INPUT_RELEASE_TAG", "").strip()
     # The original unversioned patch used the literal tag "latest".
     if requested and requested not in patches and not (requested == "latest" and requested in tags):
         raise ValueError("Requested tag is not a published patch")
     tag = requested or latest
     if not tag and not allow_empty:
         raise ValueError("No published patch release to sync")
-    print(f"Selected patch {tag or '(initial build)'}, latest patch {latest or '(none)'}")
-    output(release_tag=tag, latest_tag=latest, is_latest=str(bool(tag) and tag == latest).lower())
+    return tag, latest
 
 
 def metadata():
@@ -83,7 +87,8 @@ def metadata():
     for platform, label in (("windows", "Windows"), ("android", "Android"), ("ios", "iOS")):
         info = versions[platform]
         lines.append(f"| {label} | `{info['cn']}` | `{info['intl']}` |")
-    lines.extend(["", f"[构建记录 #{run}]({url})"])
+    sha = os.environ["GITHUB_SHA"]
+    lines.extend(["", f"[构建记录 #{run}]({url}) · 构建提交 `{sha}`"])
     Path("release-notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

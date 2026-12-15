@@ -1,0 +1,19 @@
+master:
+  api_trigger_sync_release: &sync
+    - name: sync-github-release
+      lock:
+        key: sync-github-release
+        wait: true
+        expires: 7200
+        timeout: 7200
+      docker:
+        image: python:3.13-alpine
+      stages:
+        - name: Pull and verify GitHub assets, then update CNB
+          script: |
+            set -eu
+            apk add --no-cache curl git git-lfs
+            python3 -u .github/scripts/sync_from_github.py
+
+  web_trigger: *sync
+  "crontab: 23 * * * *": *sync

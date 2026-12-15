@@ -24,14 +24,15 @@ def baseline(tag):
 
 
 def ready(fetch_version, versions) -> bool:
+    has_updates = False
     for code, old in versions.items():
         current = int(fetch_version("cn", code))
         if current <= 0:
             raise ValueError(f"Invalid CN version for {code}")
         print(f"[{code}] CN {old} -> {current}")
         if current > old:
-            return True
-    return False
+            has_updates = True
+    return has_updates
 
 
 if __name__ == "__main__":
