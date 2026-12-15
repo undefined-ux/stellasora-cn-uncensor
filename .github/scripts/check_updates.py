@@ -23,7 +23,7 @@ def baseline(tag):
     return result
 
 
-def ready(fetch_version, versions):
+def ready(fetch_version, versions) -> bool:
     for code, old in versions.items():
         current = int(fetch_version("cn", code))
         if current <= 0:

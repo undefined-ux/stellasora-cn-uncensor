@@ -38,7 +38,7 @@ jobs:
 
       - name: Checkout repository
         if: steps.precheck.outputs.busy != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           lfs: false
           persist-credentials: false
