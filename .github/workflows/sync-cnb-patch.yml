@@ -1,0 +1,323 @@
+name: Sync Latest Release to CNB Patch Branch and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to sync (leave empty for latest release)"
+        required: false
+        type: string
+        default: ""
+  workflow_run:
+    workflows: ["Build Patches and Publish Release"]
+    types:
+      - completed
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CNB_HOST: cnb.cool
+  CNB_API_BASE: https://api.cnb.cool
+  CNB_REPO: ${{ vars.CNB_REPO || 'undefined-ux/stellasora-cn-uncensor' }}
+  CNB_BRANCH: patch
+  CNB_RELEASE_TARGET: ${{ vars.CNB_RELEASE_TARGET || 'master' }}
+
+jobs:
+  sync-cnb-patch:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Validate CNB token
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CNB_TOKEN}" ]; then
+            echo "::error::Missing required secret CNB_TOKEN."
+            exit 1
+          fi
+
+      - name: Ensure Git LFS is available
+        run: |
+          set -euo pipefail
+          if ! command -v git-lfs >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends git-lfs
+          fi
+          git lfs version
+
+      - name: Download and verify release assets
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          LATEST_TAG="$(gh release view --json tagName --jq .tagName)"
+          if [ -n "${INPUT_RELEASE_TAG}" ]; then
+            gh release view "${INPUT_RELEASE_TAG}" \
+              --json tagName,name,body,isDraft,isPrerelease > release-meta.json
+          else
+            gh release view \
+              --json tagName,name,body,isDraft,isPrerelease > release-meta.json
+          fi
+
+          RELEASE_TAG="$(jq -r '.tagName // empty' release-meta.json)"
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo "::error::Failed to resolve target GitHub Release tag."
+            exit 1
+          fi
+
+          IS_LATEST="false"
+          if [ "${RELEASE_TAG}" = "${LATEST_TAG}" ]; then
+            IS_LATEST="true"
+          fi
+
+          echo "Resolved release tag: ${RELEASE_TAG} (latest=${IS_LATEST})"
+          echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "is_latest=${IS_LATEST}" >> "${GITHUB_OUTPUT}"
+
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          gh release download "${RELEASE_TAG}" --dir release-assets
+
+          cd release-assets
+          for platform in windows android ios; do
+            archive="patch-${platform}.tar.gz"
+            if [ ! -f "${archive}" ]; then
+              echo "::error::Missing expected release asset: ${archive}"
+              exit 1
+            fi
+            if [ -f "${archive}.sha256" ]; then
+              sha256sum -c "${archive}.sha256"
+            fi
+          done
+          ls -lh
+
+      - name: Extract patches and build single-commit LFS branch
+        env:
+          RELEASE_TAG: ${{ steps.download.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          rm -rf cnb-patch-repo
+          mkdir -p cnb-patch-repo
+          cd cnb-patch-repo
+
+          git init -b "${CNB_BRANCH}"
+          git lfs install --local
+
+          cat <<'EOF' > .gitattributes
+          # Store Unity3D patch bundles in Git LFS; keep manifests and metadata as plain text.
+          *.unity3d filter=lfs diff=lfs merge=lfs -text
+          EOF
+
+          # Archives contain patch/{win,and,ios}/<files>; strip leading 2 components into win/, android/, ios/.
+          declare -A TARGET_DIR=(
+            [windows]="win"
+            [android]="android"
+            [ios]="ios"
+          )
+
+          for platform in windows android ios; do
+            dir="${TARGET_DIR[${platform}]}"
+            mkdir -p "${dir}"
+            tar -xzf "../release-assets/patch-${platform}.tar.gz" --strip-components=2 -C "${dir}"
+            if [ -z "$(ls -A "${dir}")" ]; then
+              echo "::error::Extracted directory '${dir}' is empty."
+              exit 1
+            fi
+          done
+
+          if [ -f "../release-assets/versions.json" ]; then
+            cp "../release-assets/versions.json" ./versions.json
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add .gitattributes
+          git add .
+
+          LFS_COUNT="$(git lfs ls-files | wc -l | tr -d ' ')"
+          echo "Tracked Git LFS files: ${LFS_COUNT}"
+          if [ "${LFS_COUNT}" -eq 0 ]; then
+            echo "::error::Expected Git LFS to track .unity3d files, but git lfs ls-files is empty."
+            exit 1
+          fi
+
+          git commit -m "chore(patch): sync release ${RELEASE_TAG}"
+
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          echo "Branch '${CNB_BRANCH}' commit count: ${COMMIT_COUNT}"
+          if [ "${COMMIT_COUNT}" -ne 1 ]; then
+            echo "::error::Expected single-commit history, found ${COMMIT_COUNT} commits."
+            exit 1
+          fi
+
+          for dir in win android ios; do
+            echo "Directory ${dir}/: $(find "${dir}" -type f | wc -l | tr -d ' ') files"
+          done
+
+      - name: Force push squashed patch branch to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd cnb-patch-repo
+          git remote add cnb "https://cnb:${CNB_TOKEN}@${CNB_HOST}/${CNB_REPO}.git"
+          git push --force cnb "${CNB_BRANCH}:${CNB_BRANCH}"
+
+      - name: Sync GitHub Release to CNB Release
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          IS_LATEST: ${{ steps.download.outputs.is_latest }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          api_base = os.environ["CNB_API_BASE"].rstrip("/")
+          repo = os.environ["CNB_REPO"].strip("/")
+          token = os.environ["CNB_TOKEN"]
+          target_commitish = os.environ["CNB_RELEASE_TARGET"]
+          is_latest = os.environ["IS_LATEST"]
+
+          meta = json.loads(Path("release-meta.json").read_text(encoding="utf-8"))
+          tag_name = meta["tagName"]
+          title = meta.get("name") or f"Patch {tag_name}"
+          body = meta.get("body") or ""
+          draft = bool(meta.get("isDraft", False))
+          prerelease = bool(meta.get("isPrerelease", False))
+
+          def api_request(method: str, url: str, payload=None, allow_404: bool = False):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.cnb.api+json",
+              }
+              data = None
+              if payload is not None:
+                  headers["Content-Type"] = "application/json"
+                  data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      raw = resp.read().decode("utf-8", errors="replace").strip()
+                      return resp.status, (json.loads(raw) if raw else {})
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  if allow_404 and exc.code == 404:
+                      return 404, None
+                  print(
+                      f"::error::CNB API {method} {url} failed with HTTP {exc.code}: {err_body}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          encoded_tag = urllib.parse.quote(tag_name, safe="")
+          tag_url = f"{api_base}/{repo}/-/releases/tags/{encoded_tag}"
+          status, existing = api_request("GET", tag_url, allow_404=True)
+
+          if status == 200 and existing and existing.get("id"):
+              release_id = existing["id"]
+              print(f"Updating existing CNB release '{tag_name}' (id={release_id})...")
+              patch_url = f"{api_base}/{repo}/-/releases/{release_id}"
+              api_request(
+                  "PATCH",
+                  patch_url,
+                  payload={
+                      "name": title,
+                      "body": body,
+                      "draft": draft,
+                      "prerelease": prerelease,
+                      "make_latest": is_latest,
+                  },
+              )
+          else:
+              print(f"Creating CNB release '{tag_name}' (target={target_commitish}, latest={is_latest})...")
+              create_url = f"{api_base}/{repo}/-/releases"
+              _, created = api_request(
+                  "POST",
+                  create_url,
+                  payload={
+                      "tag_name": tag_name,
+                      "target_commitish": target_commitish,
+                      "name": title,
+                      "body": body,
+                      "draft": draft,
+                      "prerelease": prerelease,
+                      "make_latest": is_latest,
+                  },
+              )
+              release_id = created.get("id")
+              if not release_id:
+                  print(f"::error::CNB create release response missing id: {created}", file=sys.stderr)
+                  sys.exit(1)
+
+          assets_dir = Path("release-assets")
+          asset_files = sorted(p for p in assets_dir.iterdir() if p.is_file())
+          if not asset_files:
+              print("::error::No files found in release-assets/ to upload.", file=sys.stderr)
+              sys.exit(1)
+
+          upload_endpoint = f"{api_base}/{repo}/-/releases/{release_id}/asset-upload-url"
+          for asset in asset_files:
+              size = asset.stat().st_size
+              print(f"Uploading CNB release asset: {asset.name} ({size} bytes)")
+              _, info = api_request(
+                  "POST",
+                  upload_endpoint,
+                  payload={
+                      "asset_name": asset.name,
+                      "size": size,
+                      "overwrite": True,
+                      "ttl": 0,
+                  },
+              )
+              upload_url = info.get("upload_url")
+              verify_url = info.get("verify_url")
+              if not upload_url or not verify_url:
+                  print(
+                      f"::error::Missing upload_url or verify_url for {asset.name}: {info}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              # Presigned upload URL must be called with PUT and without Authorization header.
+              subprocess.run(
+                  [
+                      "curl",
+                      "--fail-with-body",
+                      "--silent",
+                      "--show-error",
+                      "-X",
+                      "PUT",
+                      "--upload-file",
+                      str(asset),
+                      upload_url,
+                  ],
+                  check=True,
+              )
+
+              parsed_verify = urllib.parse.urlparse(verify_url)
+              query = urllib.parse.parse_qs(parsed_verify.query)
+              if "ttl" not in query:
+                  sep = "&" if parsed_verify.query else "?"
+                  verify_url = f"{verify_url}{sep}ttl=0"
+
+              api_request("POST", verify_url)
+
+          print(f"Synced {len(asset_files)} assets to CNB release '{tag_name}' (id={release_id}).")
+          PY

@@ -3,11 +3,6 @@ name: Build Patches and Publish Release
 on:
   workflow_dispatch:
     inputs:
-      platform:
-        description: "Target platforms (comma-separated or JSON array from: ios, android, windows)"
-        required: true
-        type: string
-        default: "windows,android,ios"
       patch_version:
         description: "Release & patch version in UTC YYYYMMDDHHMM (leave empty to auto-generate)"
         required: false
@@ -22,6 +17,7 @@ env:
   REGISTRY: ghcr.io
   IMAGE: ghcr.io/undefined-ux/stellasora-cn-uncensor/patch-builder:latest
   CACHE_DIR: .cache/stella-builder
+  PLATFORMS: windows android ios
 
 jobs:
   build-and-release:
@@ -34,17 +30,14 @@ jobs:
       - name: Validate inputs
         id: validate
         env:
-          INPUT_PLATFORM: ${{ inputs.platform }}
           INPUT_PATCH_VERSION: ${{ inputs.patch_version }}
         run: |
           python3 - <<'PY'
           from datetime import datetime, timezone
-          import json
           import os
           import re
           import sys
 
-          raw_platforms = os.environ["INPUT_PLATFORM"].strip()
           raw_version = os.environ["INPUT_PATCH_VERSION"].strip()
 
           if not raw_version:
@@ -65,50 +58,10 @@ jobs:
                   )
                   sys.exit(1)
 
-          if raw_platforms.startswith("["):
-              try:
-                  parsed = json.loads(raw_platforms)
-              except json.JSONDecodeError as exc:
-                  print(f"::error::Invalid JSON array for platform: {exc}", file=sys.stderr)
-                  sys.exit(1)
-              if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
-                  print("::error::platform JSON must be an array of strings.", file=sys.stderr)
-                  sys.exit(1)
-              tokens = parsed
-          else:
-              tokens = re.split(r"[\s,]+", raw_platforms)
-
-          allowed = {
-              "windows": "win",
-              "android": "and",
-              "ios": "ios",
-          }
-
-          selected = []
-          seen = set()
-          for token in tokens:
-              name = token.strip().lower()
-              if not name:
-                  continue
-              if name not in allowed:
-                  print(
-                      f"::error::Unsupported platform '{token}'. Allowed values: ios, android, windows.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              if name not in seen:
-                  seen.add(name)
-                  selected.append(name)
-
-          if not selected:
-              print("::error::At least one platform must be specified (ios, android, windows).", file=sys.stderr)
-              sys.exit(1)
-
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"platforms={' '.join(selected)}\n")
               out.write(f"patch_version={raw_version}\n")
 
-          print(f"Validated platforms: {', '.join(selected)}")
+          print(f"Target platforms: {os.environ['PLATFORMS']}")
           print(f"Validated patch_version (UTC YYYYMMDDHHMM): {raw_version}")
           PY
 
@@ -127,7 +80,6 @@ jobs:
 
       - name: Build and verify patches
         env:
-          PLATFORMS: ${{ steps.validate.outputs.platforms }}
           PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
         run: |
           set -euo pipefail
@@ -173,7 +125,6 @@ jobs:
 
       - name: Package platform patches
         env:
-          PLATFORMS: ${{ steps.validate.outputs.platforms }}
           PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
         run: |
           set -euo pipefail
@@ -194,17 +145,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PLATFORMS: ${{ steps.validate.outputs.platforms }}
           PATCH_VERSION: ${{ steps.validate.outputs.patch_version }}
         run: |
           set -euo pipefail
           RELEASE_TAG="${PATCH_VERSION}"
-
-          # Preserve previously recorded platform versions if a partial-platform build runs.
-          rm -f prev-versions.json
-          if gh release download --pattern "versions.json" --output prev-versions.json >/dev/null 2>&1; then
-            echo "Loaded previous versions.json from latest release."
-          fi
 
           python3 - <<'PY'
           import json
@@ -216,21 +160,7 @@ jobs:
           release_ver = os.environ["PATCH_VERSION"]
           built_platforms = os.environ["PLATFORMS"].split()
 
-          merged = {}
-          prev_path = Path("prev-versions.json")
-          if prev_path.is_file():
-              try:
-                  prev = json.loads(prev_path.read_text(encoding="utf-8"))
-                  if isinstance(prev.get("platforms"), dict):
-                      for k, v in prev["platforms"].items():
-                          if k in ("windows", "android", "ios") and isinstance(v, dict):
-                              cn_v = v.get("cn")
-                              intl_v = v.get("intl")
-                              if isinstance(cn_v, int) and isinstance(intl_v, int):
-                                  merged[k] = {"cn": cn_v, "intl": intl_v}
-              except Exception:
-                  pass
-
+          platforms_info = {}
           cn_re = re.compile(r"\bCN:\s+.*?latest RES_VER=([0-9]+)")
           intl_re = re.compile(r"\bINTL:\s+.*?latest RES_VER=([0-9]+)")
 
@@ -244,14 +174,14 @@ jobs:
                       file=sys.stderr,
                   )
                   sys.exit(1)
-              merged[plat] = {
+              platforms_info[plat] = {
                   "cn": int(cn_match.group(1)),
                   "intl": int(intl_match.group(1)),
               }
 
           payload = {
               "release_version": release_ver,
-              "platforms": {k: merged[k] for k in ("windows", "android", "ios") if k in merged},
+              "platforms": {k: platforms_info[k] for k in ("windows", "android", "ios")},
           }
           Path("dist/versions.json").write_text(
               json.dumps(payload, indent=2, ensure_ascii=False) + "\n",

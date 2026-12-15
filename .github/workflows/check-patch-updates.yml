@@ -159,5 +159,4 @@ jobs:
 
           echo "Dispatching ${BUILD_WORKFLOW} patch_version=${PATCH_VERSION}"
           gh workflow run "${BUILD_WORKFLOW}" \
-            -f "platform=windows,android,ios" \
             -f "patch_version=${PATCH_VERSION}"
