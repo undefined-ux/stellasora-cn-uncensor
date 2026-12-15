@@ -3,7 +3,7 @@
 将游戏的 `PatchResServerUrl` 请求代理到 CNB 仓库：
 
 - `/`：HTML 状态页，显示 GitHub Actions 构建状态、各端补丁版本与 CN/INTL 对应版本，并通过平台 Tab 展示对应端使用说明。页面可缓存 30 秒。
-- `/badge/<platform>`：Shields.io Endpoint JSON 接口（支持 `win` / `windows`、`and` / `android`、`ios`），返回对应平台的实时补丁版本（`$RES_VER` 与 `$CLIENT_VER`）。
+- `/badge/<platform>.svg` 与 `/badge/<platform>`：直接输出 SVG 徽章或 Shields.io Endpoint JSON（支持 `win` / `windows`、`and` / `android`、`ios`），显示对应平台适配的 CN / INTL 资源版本。
 - `/health`：独立的 JSON 健康检查，不访问 CNB。
 - `/patch/<platform>/<name>.mani`：直接 `302` 重定向至 CNB Raw 地址。
 - `/patch/<platform>/<name>.unity3d`：拉取 CNB Raw 获取 Git LFS 指针并解析 `sha256` 与 `size`，调用 CNB Git LFS Batch API 获取真实下载直链后 `302` 重定向（支持通过 Cloudflare Edge Cache 缓存指针与签名直链）。

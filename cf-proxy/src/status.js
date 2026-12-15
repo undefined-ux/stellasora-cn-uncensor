@@ -78,31 +78,84 @@ export function findPlatform(platformKey) {
   return PLATFORMS.find((p) => p.code === key || p.dir === key || p.verKey === key) || null;
 }
 
-export async function badgeResponse(request, platformKey, { fetchImpl, rawUrl, auth }) {
+const PLATFORM_ICONS = {
+  win: '<path fill="#fff" d="M0 1.75L5.7 1v5.5H0V1.75zm6.4-.84L14 0v6.5H6.4V.91zM0 7.2h5.7v5.5L0 11.95V7.2zm6.4 0H14v6.5l-7.6-1.08V7.2z"/>',
+  and: '<path fill="#fff" d="M10.45 4.42l1.02-1.77a.25.25 0 0 0-.43-.25L9.99 4.2a6.45 6.45 0 0 0-5.98 0L2.96 2.4a.25.25 0 0 0-.43.25l1.02 1.77A5.95 5.95 0 0 0 .5 9.5h13a5.95 5.95 0 0 0-3.05-5.08zM4.25 7.5a.65.65 0 1 1 0-1.3.65.65 0 0 1 0 1.3zm5.5 0a.65.65 0 1 1 0-1.3.65.65 0 0 1 0 1.3z"/>',
+  ios: '<path fill="#fff" d="M11.15 7.42c-.02-1.76 1.44-2.61 1.5-2.65-.82-1.2-2.1-1.36-2.55-1.38-1.08-.11-2.12.64-2.67.64-.55 0-1.4-.62-2.3-.6-1.18.02-2.27.69-2.88 1.75-1.23 2.13-.31 5.29.88 7.02.58.85 1.28 1.8 2.2 1.76.88-.04 1.22-.57 2.28-.57 1.07 0 1.37.57 2.3.55.95-.02 1.55-.86 2.13-1.71.67-.98.95-1.93.97-1.98-.02-.01-1.84-.71-1.86-2.83zM9.4 2.25c.49-.59.82-1.41.73-2.25-.7.03-1.56.47-2.06 1.06-.45.52-.85 1.36-.74 2.16.79.06 1.59-.4 2.07-.97z"/>',
+};
+
+function estimateTextWidth(text) {
+  let width = 0;
+  for (const ch of String(text)) {
+    if ("ilI.,·|! ".includes(ch)) width += 4;
+    else if ("mwMW".includes(ch)) width += 9.5;
+    else if (ch >= "A" && ch <= "Z") width += 7.5;
+    else width += 6.7;
+  }
+  return Math.ceil(width);
+}
+
+function renderBadgeSvg({ label, message, color, icon }) {
+  const iconWidth = icon ? 16 : 0;
+  const labelWidth = estimateTextWidth(label) + iconWidth + 14;
+  const messageWidth = estimateTextWidth(message) + 14;
+  const totalWidth = labelWidth + messageWidth;
+  const labelCenterX = iconWidth + (labelWidth - iconWidth) / 2;
+  const messageCenterX = labelWidth + messageWidth / 2;
+  const safeLabel = escapeHtml(label);
+  const safeMessage = escapeHtml(message);
+  const safeAria = escapeHtml(`${label}: ${message}`);
+  const iconSvg = icon ? `<svg x="6" y="4" width="12" height="12" viewBox="0 0 14 14">${icon}</svg>` : "";
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="20" role="img" aria-label="${safeAria}"><title>${safeAria}</title><linearGradient id="s" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient><clipPath id="r"><rect width="${totalWidth}" height="20" rx="3" fill="#fff"/></clipPath><g clip-path="url(#r)"><rect width="${labelWidth}" height="20" fill="#555"/><rect x="${labelWidth}" width="${messageWidth}" height="20" fill="${color}"/><rect width="${totalWidth}" height="20" fill="url(#s)"/></g>${iconSvg}<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="11"><text x="${labelCenterX}" y="15" fill="#010101" fill-opacity=".3">${safeLabel}</text><text x="${labelCenterX}" y="14">${safeLabel}</text><text x="${messageCenterX}" y="15" fill="#010101" fill-opacity=".3">${safeMessage}</text><text x="${messageCenterX}" y="14">${safeMessage}</text></g></svg>`;
+}
+
+function formatBadgeMessage(ver, manifest) {
+  const parts = [];
+  if (ver?.cn) parts.push(`CN ${ver.cn}`);
+  if (ver?.intl) parts.push(`INTL ${ver.intl}`);
+  if (parts.length > 0) return parts.join(" · ");
+  if (manifest?.version) {
+    return manifest.client ? `${manifest.version} (v${manifest.client})` : manifest.version;
+  }
+  return "unavailable";
+}
+
+export async function badgeResponse(request, platformKey, { fetchImpl, rawUrl, auth, format = "json" }) {
   const platform = findPlatform(platformKey);
   if (!platform) return null;
 
+  const isSvg = format === "svg";
   const headers = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "public, max-age=60",
+    "Content-Type": isSvg ? "image/svg+xml; charset=utf-8" : "application/json; charset=utf-8",
+    "Cache-Control": "public, max-age=60, s-maxage=60",
   };
   if (request.method === "HEAD") return new Response(null, { status: 200, headers });
 
-  const manifest = await fetchManifest(rawUrl(`${platform.dir}/ss_${platform.code}.mani`), auth, fetchImpl).catch(
-    () => ({}),
-  );
-  const message = manifest.version
-    ? manifest.client
-      ? `${manifest.version} (v${manifest.client})`
-      : manifest.version
-    : "unavailable";
+  const [versions, manifest] = await Promise.all([
+    fetchVersionsJson(rawUrl("versions.json"), auth, fetchImpl).catch(() => null),
+    fetchManifest(rawUrl(`${platform.dir}/ss_${platform.code}.mani`), auth, fetchImpl).catch(() => ({})),
+  ]);
+  const ver = versions?.platforms?.[platform.verKey] || null;
+  const message = formatBadgeMessage(ver, manifest);
+  const available = message !== "unavailable";
+
+  if (isSvg) {
+    const svg = renderBadgeSvg({
+      label: platform.name,
+      message,
+      color: available ? "#2ea44f" : "#9f9f9f",
+      icon: PLATFORM_ICONS[platform.code] || "",
+    });
+    return new Response(svg, { status: 200, headers });
+  }
 
   return new Response(
     JSON.stringify({
       schemaVersion: 1,
       label: platform.name,
       message,
-      color: manifest.version ? "brightgreen" : "lightgrey",
+      color: available ? "brightgreen" : "lightgrey",
       cacheSeconds: 300,
     }),
     { status: 200, headers },

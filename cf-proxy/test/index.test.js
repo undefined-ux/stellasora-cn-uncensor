@@ -278,35 +278,45 @@ test("homepage selects default tab based on User-Agent", async () => {
   assert.match(winHtml, /id="tab-win" checked/);
 });
 
-test("badge endpoint returns Shields.io JSON for valid platforms and 404 for unknown", async () => {
+test("badge endpoint returns CN/INTL versions as SVG or Shields.io JSON and 404 for unknown", async () => {
   const calls = [];
   const fakeFetch = async (url) => {
     calls.push(url);
-    if (url.endsWith("win/ss_win.mani")) {
-      return new Response("$RES_VER:2610161421\r\n$CLIENT_VER:2.0.0\r\n");
+    if (url.endsWith("versions.json")) {
+      return new Response(
+        JSON.stringify({
+          release_version: "202612150835",
+          platforms: {
+            windows: { cn: 2612041347, intl: 2612041335 },
+            android: { cn: 2612041346, intl: 2612041333 },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
     }
-    if (url.endsWith("android/ss_and.mani")) {
-      return new Response("$RES_VER:2610161422\n");
+    if (url.endsWith("win/ss_win.mani")) {
+      return new Response("$RES_VER:202612150835\r\n$CLIENT_VER:2.0.0\r\n");
+    }
+    if (url.endsWith("ios/ss_ios.mani")) {
+      return new Response("$RES_VER:202612150835\n");
     }
     return new Response("Not Found", { status: 404 });
   };
 
-  const winRes = await handleRequest(new Request("https://proxy.example.com/badge/win"), ENV, fakeFetch);
-  assert.equal(winRes.status, 200);
-  assert.deepEqual(await winRes.json(), {
-    schemaVersion: 1,
-    label: "Windows",
-    message: "2610161421 (v2.0.0)",
-    color: "brightgreen",
-    cacheSeconds: 300,
-  });
+  const winSvgRes = await handleRequest(new Request("https://proxy.example.com/badge/win.svg"), ENV, fakeFetch);
+  assert.equal(winSvgRes.status, 200);
+  assert.match(winSvgRes.headers.get("content-type"), /image\/svg\+xml/);
+  const winSvg = await winSvgRes.text();
+  assert.match(winSvg, /^<svg /);
+  assert.match(winSvg, /Windows: CN 2612041347 · INTL 2612041335/);
+  assert.match(winSvg, /#2ea44f/);
 
   const andRes = await handleRequest(new Request("https://proxy.example.com/badge/android"), ENV, fakeFetch);
   assert.equal(andRes.status, 200);
   assert.deepEqual(await andRes.json(), {
     schemaVersion: 1,
     label: "Android",
-    message: "2610161422",
+    message: "CN 2612041346 · INTL 2612041333",
     color: "brightgreen",
     cacheSeconds: 300,
   });
@@ -316,20 +326,31 @@ test("badge endpoint returns Shields.io JSON for valid platforms and 404 for unk
   assert.deepEqual(await iosRes.json(), {
     schemaVersion: 1,
     label: "iOS",
-    message: "unavailable",
-    color: "lightgrey",
+    message: "202612150835",
+    color: "brightgreen",
     cacheSeconds: 300,
   });
 
+  const unavailableRes = await handleRequest(
+    new Request("https://proxy.example.com/badge/ios.svg"),
+    ENV,
+    async () => new Response("Not Found", { status: 404 }),
+  );
+  assert.equal(unavailableRes.status, 200);
+  const unavailableSvg = await unavailableRes.text();
+  assert.match(unavailableSvg, /iOS: unavailable/);
+  assert.match(unavailableSvg, /#9f9f9f/);
+
   const headRes = await handleRequest(
-    new Request("https://proxy.example.com/badge/win", { method: "HEAD" }),
+    new Request("https://proxy.example.com/badge/win.svg", { method: "HEAD" }),
     ENV,
     fakeFetch,
   );
   assert.equal(headRes.status, 200);
   assert.equal(headRes.body, null);
+  assert.match(headRes.headers.get("content-type"), /image\/svg\+xml/);
 
-  const unknownRes = await handleRequest(new Request("https://proxy.example.com/badge/linux"), ENV, fakeFetch);
+  const unknownRes = await handleRequest(new Request("https://proxy.example.com/badge/linux.svg"), ENV, fakeFetch);
   assert.equal(unknownRes.status, 404);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 6);
 });

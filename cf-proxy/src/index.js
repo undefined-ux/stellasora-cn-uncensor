@@ -2,7 +2,7 @@ import { badgeResponse, statusPage } from "./status.js";
 export { PatchCheckScheduler } from "./scheduler.js";
 
 const ROUTE_RE = /^\/patch\/(win|and|ios)\/([A-Za-z0-9._-]+)$/;
-const BADGE_ROUTE_RE = /^\/badge\/([A-Za-z]+)$/;
+const BADGE_ROUTE_RE = /^\/badge\/([A-Za-z]+)(\.svg)?$/;
 const PLATFORM_DIR = {
   win: "win",
   and: "android",
@@ -287,6 +287,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
       fetchImpl,
       rawUrl: (path) => buildRawUrl(env, path),
       auth: buildAuthHeader(env),
+      format: badgeMatch[2] ? "svg" : "json",
     });
     return res || jsonResponse({ error: "Not Found" }, 404);
   }
