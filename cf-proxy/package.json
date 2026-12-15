@@ -6,9 +6,9 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node --test test/index.test.js"
+    "test": "node --test test/*.test.js"
   },
   "devDependencies": {
-    "wrangler": "^3.99.0"
+    "wrangler": "^4.173.1"
   }
 }

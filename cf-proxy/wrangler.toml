@@ -2,6 +2,18 @@ name = "stellasora-patch-proxy"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
+# Only bootstrap or repair a missing alarm. The alarm owns the check interval.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[durable_objects.bindings]]
+name = "PATCH_CHECK_SCHEDULER"
+class_name = "PatchCheckScheduler"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PatchCheckScheduler"]
+
 [vars]
 CNB_BASE_URL = "https://cnb.cool"
 CNB_REPO = "undefined-ux/stellasora-cn-uncensor"

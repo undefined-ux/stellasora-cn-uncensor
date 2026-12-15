@@ -1,8 +1,7 @@
 name: Check Patch Updates
 
 on:
-  schedule:
-    - cron: "42 * * * *"
+  # Scheduled by the Cloudflare PatchCheckScheduler. Manual runs remain available.
   workflow_dispatch:
 
 concurrency:
@@ -20,24 +19,7 @@ jobs:
       actions: write
 
     steps:
-      - name: Check if build-patch workflow is running
-        id: precheck
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          ACTIVE_RUN="$(gh api "repos/${GH_REPO}/actions/workflows/${BUILD_WORKFLOW}/runs?per_page=20" \
-            --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested" or .status == "pending")][0] | if . then "\(.id) (\(.status))" else "" end')"
-          if [ -n "${ACTIVE_RUN}" ]; then
-            echo "build-patch workflow is currently active: run #${ACTIVE_RUN}. Deferring check to next run."
-            echo "busy=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "busy=false" >> "${GITHUB_OUTPUT}"
-          fi
-
       - name: Checkout repository
-        if: steps.precheck.outputs.busy != 'true'
         uses: actions/checkout@v6
         with:
           lfs: false
@@ -45,14 +27,13 @@ jobs:
 
       - name: Select latest published patch
         id: patch
-        if: steps.precheck.outputs.busy != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: python3 .github/scripts/patch_release.py baseline
 
       - name: Download patch baseline
-        if: steps.precheck.outputs.busy != 'true' && steps.patch.outputs.release_tag != ''
+        if: steps.patch.outputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -64,7 +45,6 @@ jobs:
         env:
           PYTHONPATH: patch-builder/src
           RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
-        if: steps.precheck.outputs.busy != 'true'
         run: |
           set -euo pipefail
           if ! python3 -m pip --version >/dev/null 2>&1; then
@@ -78,7 +58,7 @@ jobs:
           python3 .github/scripts/check_updates.py
 
       - name: Trigger build-patch workflow
-        if: steps.precheck.outputs.busy != 'true' && steps.check.outputs.has_updates == 'true'
+        if: steps.check.outputs.has_updates == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -88,7 +68,7 @@ jobs:
           ACTIVE_RUN="$(gh api "repos/${GH_REPO}/actions/workflows/${BUILD_WORKFLOW}/runs?per_page=20" \
             --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested" or .status == "pending")][0] | if . then "\(.id) (\(.status))" else "" end')"
           if [ -n "${ACTIVE_RUN}" ]; then
-            echo "build-patch workflow became active during check: run #${ACTIVE_RUN}. Deferring trigger to next run."
+            echo "build-patch workflow is active: run #${ACTIVE_RUN}. Deferring trigger to next run."
             exit 0
           fi
 

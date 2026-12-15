@@ -1,4 +1,5 @@
 import { statusPage } from "./status.js";
+export { PatchCheckScheduler } from "./scheduler.js";
 
 const ROUTE_RE = /^\/patch\/(win|and|ios)\/([A-Za-z0-9._-]+)$/;
 const PLATFORM_DIR = {
@@ -315,6 +316,16 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
 }
 
 export default {
+  async scheduled(_controller, env) {
+    if (!env.PATCH_CHECK_TOKEN) {
+      throw new Error("PATCH_CHECK_TOKEN is required to schedule patch checks");
+    }
+    const scheduler = env.PATCH_CHECK_SCHEDULER;
+    const stub = scheduler.get(scheduler.idFromName("patch-check"));
+    const response = await stub.fetch("https://scheduler.internal/ensure-alarm");
+    if (!response.ok) throw new Error(`Failed to initialize patch check alarm (${response.status})`);
+  },
+
   fetch(request, env) {
     return handleRequest(request, env);
   },
