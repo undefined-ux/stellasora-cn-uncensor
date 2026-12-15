@@ -18,7 +18,7 @@
 - `GITHUB_WORKFLOW`：查询状态的 GitHub Actions 工作流文件名，默认 `build-patch.yml`
 - `GITHUB_TOKEN`（可选，私有仓库或提高 API 限流时通过 `npx wrangler secret put GITHUB_TOKEN` 设置）
 - `CNB_TOKEN`（可选，私有仓库时通过 `npx wrangler secret put CNB_TOKEN` 设置）
-- `LFS_DIRECT_URL_TEMPLATE`（可选，设置后跳过 Batch API，直接按模板拼接 SHA-256 重定向）
+- `LFS_DIRECT_URL_TEMPLATE`（推荐填写 可选，设置后跳过 Batch API，直接按模板拼接 SHA-256 重定向）
 
 ```bash
 cd cf-proxy
