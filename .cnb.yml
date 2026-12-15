@@ -10,11 +10,12 @@ master:
       docker:
         image: python:3.13-alpine
       stages:
+        - name: Install sync dependencies
+          script: apk add --no-cache curl git git-lfs
         - name: Pull and verify GitHub assets, then update CNB
-          script: |
-            set -eu
-            apk add --no-cache curl git git-lfs
-            python3 -u .github/scripts/sync_from_github.py
+          imports:
+            - https://cnb.cool/undefined-ux/secrets/-/blob/main/stellasora-cn-uncensor-env.yml
+          script: python3 -u .github/scripts/sync_from_github.py
 
   web_trigger: *sync
   "crontab: 23 * * * *":

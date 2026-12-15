@@ -14,6 +14,7 @@ GitHub 的 `Sync Code to CNB` 继续把 `master` 镜像到 CNB。补丁或 iOS �
 - GitHub 的 `Trigger CNB Patch Sync` 支持手动重传。留空 `release_tag` 恢复最新补丁，指定旧标签进行回滚。定时任务会保留手动回滚，直到发布更新的补丁。
 - iOS 工具包仅更新同名 Release，不更新补丁分支。定时任务也会核对 `ios-mitm` 的发布说明和附件大小。如需立即重试，在 CNB 手动设置 `SYNC_KIND=ios`。自定义标签通过 `SYNC_TAG` 指定，不参与定时核对。
 - GitHub 触发时沿用仓库变量 `CNB_RELEASE_TARGET`。CNB 手动和定时任务默认以 `master` 为 Release 目标，需要其他分支时在 CNB 配置 `SYNC_TARGET`。
-- 默认匿名读取公开的 GitHub 仓库。如果 GitHub API 对共享出口限流，可通过 CNB 密钥导入 `GITHUB_READ_TOKEN`，只授予该仓库内容读取权限。下载公开附件时不会携带该令牌。
+- 同步步骤从 CNB 密钥仓库 `undefined-ux/secrets` 的 `main` 分支导入 `stellasora-cn-uncensor-env.yml`。文件中需要有 `GITHUB_READ_TOKEN`，只需授予目标 GitHub 仓库的 Contents 读取权限。令牌只用于查询 Release 列表，下载公开附件时不携带。
+- 运行日志应显示 `GitHub Releases API: authenticated`。如果导入失败，检查[密钥仓库的引用权限](https://docs.cnb.cool/zh/repo/secret.html)，包括触发用户、仓库、分支和事件范围。若 GitHub 返回 403 或 429，查看日志中的剩余配额和重试时间。
 
 参阅 CNB 的[触发规则](https://docs.cnb.cool/zh/build/trigger-rule.html)、[定时任务](https://docs.cnb.cool/zh/build/crontab.html)和[临时令牌权限](https://docs.cnb.cool/zh/build/build-in-env.html)。

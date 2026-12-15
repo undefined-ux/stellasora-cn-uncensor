@@ -23,18 +23,44 @@ IOS_PACKAGES = ["ios-mitm-windows-x64.zip", "ios-mitm-macos-arm64.tar.gz",
                 "ios-mitm-macos-x64.tar.gz", "ios-mitm-linux-x64.tar.gz"]
 
 
+def release_page(page, token):
+    url = f"https://api.github.com/repos/{SOURCE}/releases?per_page=100&page={page}"
+    # Only request the quota headers. Never log credentials or response bodies.
+    report = "%{http_code}|%header{x-ratelimit-remaining}|%header{x-ratelimit-reset}|%header{retry-after}"
+    with TemporaryDirectory() as tmp:
+        body = Path(tmp) / "releases.json"
+        args = [*CURL, "--max-time", "90", "--url", url, "--output", str(body), "--write-out", report]
+        headers = None
+        if token:
+            args.extend(["--header", "@-"])
+            headers = f"Authorization: Bearer {token}\n".encode()
+        result = subprocess.run(args, input=headers, stdout=subprocess.PIPE)
+        if result.returncode not in (0, 22):
+            result.check_returncode()
+        status, remaining, reset, retry = result.stdout.decode("ascii").strip().split("|")
+        if status in ("401", "403", "429"):
+            mode = "authenticated" if token else "anonymous"
+            if remaining == "0" or status == "429" or retry:
+                reason = f"rate limited (remaining={remaining}, reset={reset}, retry-after={retry})"
+            elif token:
+                reason = "check GITHUB_READ_TOKEN validity and repository Contents: read access"
+            else:
+                reason = "request denied, no GITHUB_READ_TOKEN supplied. Check CNB secret imports"
+            raise RuntimeError(f"GitHub Releases API HTTP {status} ({mode}): {reason}")
+        result.check_returncode()
+        return json.loads(body.read_bytes())
+
+
 def published():
     releases = {}
     page = 1
+    # Pass the token to the API via stdin only. Git, LFS and asset downloads do not need it.
+    token = os.environ.pop("GITHUB_READ_TOKEN", "").strip()
+    if os.getenv("CNB") and not token:
+        raise RuntimeError("Missing GITHUB_READ_TOKEN. Check the CNB secret file and its import permissions.")
+    print("GitHub Releases API:", "authenticated" if token else "anonymous")
     while True:
-        url = f"https://api.github.com/repos/{SOURCE}/releases?per_page=100&page={page}"
-        args = [*CURL, "--max-time", "90", "--url", url]
-        # Optional for shared runner IPs subject to GitHub's anonymous API quota.
-        token = os.getenv("GITHUB_READ_TOKEN")
-        headers = f"Authorization: Bearer {token}\n".encode() if token else None
-        if token:
-            args.extend(["--header", "@-"])
-        items = json.loads(subprocess.check_output(args, input=headers))
+        items = release_page(page, token)
         for item in items:
             if not item["draft"] and not item["prerelease"]:
                 releases[item["tag_name"]] = item
