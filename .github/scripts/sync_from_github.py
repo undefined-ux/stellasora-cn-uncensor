@@ -76,8 +76,9 @@ def verify(assets, dest, kind):
             raise ValueError(f"SHA256 mismatch: {name}")
 
 
-def sync(dest, kind, requested, force):
-    releases = published()
+def sync(dest, kind, requested, force, *, releases=None):
+    if releases is None:
+        releases = published()
     if kind == "patch":
         tag, latest = choose_patch(releases, requested, allow_empty=not force)
         if not tag:
@@ -109,7 +110,7 @@ def sync(dest, kind, requested, force):
                 raise ValueError("versions.json does not match the selected patch")
             branch = branch or branch_needed(base, "patch", tag, versions)
 
-    release = force or kind == "ios" or release_needed(base, meta)
+    release = force or release_needed(base, meta)
     print(f"Sync {tag}: patch branch={branch}, release={release}")
     if not branch and not release:
         return
@@ -131,13 +132,25 @@ def sync(dest, kind, requested, force):
         print(f"Published CNB release in {monotonic() - started:.1f}s")
 
 
+def run():
+    kind = os.getenv("SYNC_KIND", "patch")
+    releases = published()
+    if kind == "reconcile":
+        tasks = [("patch", "", False)]
+        if "ios-mitm" in releases:
+            tasks.append(("ios", "ios-mitm", False))
+    else:
+        tasks = [(kind, os.getenv("SYNC_TAG", "").strip(), kind == "ios" or os.getenv("SYNC_FORCE") == "true")]
+    for kind, tag, force in tasks:
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "assets"
+            dest.mkdir()
+            sync(dest, kind, tag, force, releases=releases)
+
+
 if __name__ == "__main__":
     if not os.getenv("CNB_TOKEN"):
         raise SystemExit("Missing CNB job token")
     os.environ["CNB_REPO"] = os.environ["CNB_REPO_SLUG"]
     os.environ["CNB_RELEASE_TARGET"] = os.getenv("SYNC_TARGET") or "master"
-    with TemporaryDirectory() as tmp:
-        dest = Path(tmp) / "assets"
-        dest.mkdir()
-        sync(dest, os.getenv("SYNC_KIND", "patch"), os.getenv("SYNC_TAG", "").strip(),
-             os.getenv("SYNC_FORCE") == "true")
+    run()

@@ -24,6 +24,10 @@ def release_needed(base, meta):
     if not remote or remote.get("draft") or remote.get("prerelease"):
         print(f"CNB release {tag} is missing or unpublished")
         return True
+    # The helper reuses one tag. Its notes identify the source commit even for equal-sized rebuilds.
+    if tag == "ios-mitm" and (remote.get("body") or "").split() != (meta.get("body") or "").split():
+        print("CNB iOS helper release notes differ from GitHub")
+        return True
     sizes = {a["name"]: a["size"] for a in remote.get("assets") or []}
     missing = [a["name"] for a in meta["assets"] if sizes.get(a["name"]) != a["size"]]
     if missing:

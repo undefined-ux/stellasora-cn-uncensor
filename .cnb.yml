@@ -1,6 +1,7 @@
 master:
   api_trigger_sync_release: &sync
-    - name: sync-github-release
+    - &pipeline
+      name: sync-github-release
       lock:
         key: sync-github-release
         wait: true
@@ -16,4 +17,7 @@ master:
             python3 -u .github/scripts/sync_from_github.py
 
   web_trigger: *sync
-  "crontab: 23 * * * *": *sync
+  "crontab: 23 * * * *":
+    - <<: *pipeline
+      env:
+        SYNC_KIND: reconcile

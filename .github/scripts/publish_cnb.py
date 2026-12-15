@@ -8,6 +8,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+class CnbHttpError(RuntimeError):
+    def __init__(self, label, status):
+        super().__init__(f"{label} failed with HTTP {status}")
+        self.status = status
+
+
 def repo_base():
     return "https://api.cnb.cool/" + os.environ["CNB_REPO"].strip("/") + "/-"
 
@@ -35,7 +41,7 @@ def curl(label, args, *, data=None, missing_ok=False, upload_size=None):
         if missing_ok and status == "404":
             return None
         if result.returncode or not status.startswith("2"):
-            raise RuntimeError(f"{label} failed with HTTP {status}")
+            raise CnbHttpError(label, status)
         if upload_size is not None:
             if int(sent) != upload_size:
                 raise RuntimeError(f"{label} sent {sent} of {upload_size} bytes")

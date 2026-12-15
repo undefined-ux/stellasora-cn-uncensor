@@ -3,7 +3,7 @@
 import os
 import sys
 
-from publish_cnb import api, repo_base
+from publish_cnb import CnbHttpError, api, repo_base
 
 
 def trigger(kind):
@@ -17,9 +17,15 @@ def trigger(kind):
         "SYNC_FORCE": "true",
         "SYNC_TARGET": os.environ["CNB_RELEASE_TARGET"],
     }
-    api("POST", repo_base() + "/build/start", {
-        "branch": "master", "event": "api_trigger_sync_release", "env": env,
-    })
+    try:
+        api("POST", repo_base() + "/build/start", {
+            "branch": "master", "event": "api_trigger_sync_release", "env": env,
+        })
+    except CnbHttpError as exc:
+        if exc.status == "403":
+            print("::error::CNB denied build/start. Check CNB_TOKEN repo-cnb-trigger:rw "
+                  "and the user's build permissions on master.")
+        raise
     print(f"Requested {kind} sync. Check the CNB pipeline for completion: https://cnb.cool/{repo}/-/build")
 
 
