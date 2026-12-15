@@ -1,0 +1,166 @@
+name: Build and Publish iOS MITM Packages
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "ios-mitm/**"
+      - ".github/workflows/build-ios-mitm.yml"
+      - ".github/scripts/mitmproxy-*.sha256"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag on GitHub and CNB (kept non-latest)"
+        required: false
+        type: string
+        default: "ios-mitm"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  MITM_VER: "12.3.1"
+  RELEASE_TAG: ${{ inputs.release_tag || 'ios-mitm' }}
+  IS_LATEST: "false"
+  CNB_REPO: ${{ vars.CNB_REPO || 'undefined-ux/stellasora-cn-uncensor' }}
+  CNB_RELEASE_TARGET: ${{ vars.CNB_RELEASE_TARGET || 'master' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/${RELEASE_TAG}"
+          if [[ "${RELEASE_TAG}" == latest || "${RELEASE_TAG}" == -* || "${RELEASE_TAG}" =~ ^(patch-)?[0-9]{12}$ ]]; then
+            echo "::error::Invalid tag or reserved patch version"
+            exit 1
+          fi
+
+      - name: Verify pinned upstream archives
+        run: |
+          set -euo pipefail
+          mkdir -p upstream
+          cd upstream
+          for suffix in windows-x86_64.zip macos-arm64.tar.gz macos-x86_64.tar.gz linux-x86_64.tar.gz; do
+            file="mitmproxy-${MITM_VER}-${suffix}"
+            curl -fsSL --proto '=https' --retry 3 -o "$file" "https://downloads.mitmproxy.org/${MITM_VER}/${file}"
+          done
+          sha256sum -- *.zip *.tar.gz | sort > ../actual.sha256
+          sort "../.github/scripts/mitmproxy-${MITM_VER}.sha256" | diff -u - ../actual.sha256
+
+      - name: Build Windows, macOS, and Linux packages
+        run: |
+          set -euo pipefail
+          rm -rf build dist
+          mkdir -p build dist
+
+          # Windows x64 (.zip)
+          echo "::group::Package windows-x64"
+          mkdir -p build/win-raw build/ios-mitm-windows-x64
+          unzip -q "upstream/mitmproxy-${MITM_VER}-windows-x86_64.zip" -d build/win-raw
+          MITMDUMP_WIN="$(find build/win-raw -type f -name 'mitmdump.exe' | head -n 1)"
+          if [ -z "${MITMDUMP_WIN}" ]; then
+            echo "::error::mitmdump.exe not found in official archive"
+            exit 1
+          fi
+          cp "${MITMDUMP_WIN}" build/ios-mitm-windows-x64/mitmdump.exe
+          cp ios-mitm/stella_manifest_mitm.py ios-mitm/start.bat ios-mitm/README.md build/ios-mitm-windows-x64/
+          (cd build && zip -qr "../dist/ios-mitm-windows-x64.zip" ios-mitm-windows-x64)
+          echo "::endgroup::"
+
+          # macOS arm64, macOS x64, Linux x64 (.tar.gz)
+          declare -A ARCHIVES=(
+            [macos-arm64]="mitmproxy-${MITM_VER}-macos-arm64.tar.gz"
+            [macos-x64]="mitmproxy-${MITM_VER}-macos-x86_64.tar.gz"
+            [linux-x64]="mitmproxy-${MITM_VER}-linux-x86_64.tar.gz"
+          )
+
+          for target in macos-arm64 macos-x64 linux-x64; do
+            echo "::group::Package ${target}"
+            mkdir -p "build/${target}-raw" "build/ios-mitm-${target}"
+            tar -xzf "upstream/${ARCHIVES[${target}]}" -C "build/${target}-raw"
+            MITMDUMP_BIN="$(find "build/${target}-raw" -type f -name 'mitmdump' | head -n 1)"
+            if [ -z "${MITMDUMP_BIN}" ]; then
+              echo "::error::mitmdump not found in ${ARCHIVES[${target}]}"
+              exit 1
+            fi
+            cp "${MITMDUMP_BIN}" "build/ios-mitm-${target}/mitmdump"
+            cp ios-mitm/stella_manifest_mitm.py ios-mitm/start.sh ios-mitm/README.md "build/ios-mitm-${target}/"
+            chmod +x "build/ios-mitm-${target}/mitmdump" "build/ios-mitm-${target}/start.sh"
+            tar -C build -czf "dist/ios-mitm-${target}.tar.gz" "ios-mitm-${target}"
+            echo "::endgroup::"
+          done
+
+          (cd dist && sha256sum ios-mitm-* > SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Stage verified packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-packages
+          path: dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TITLE: iOS MITM Helper (${{ env.RELEASE_TAG }})
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --strict --check SHA256SUMS.txt)
+          cat <<EOF > release-notes.md
+          ## Stella Sora iOS MITM Helper
+
+          - **Bundled mitmproxy**: \`v${MITM_VER}\`
+          - **Commit**: \`${GITHUB_SHA}\`
+
+          ### Downloads
+          - \`ios-mitm-windows-x64.zip\` (Windows x64)
+          - \`ios-mitm-macos-arm64.tar.gz\` (macOS Apple Silicon)
+          - \`ios-mitm-macos-x64.tar.gz\` (macOS Intel)
+          - \`ios-mitm-linux-x64.tar.gz\` (Linux x64)
+          EOF
+
+          python3 .github/scripts/publish_github.py
+
+      - name: Sync Release to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "::warning::CNB_TOKEN is not configured, skipping CNB sync"
+            exit 0
+          fi
+          python3 -u .github/scripts/publish_cnb.py dist
