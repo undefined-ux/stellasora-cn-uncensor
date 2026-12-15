@@ -10,7 +10,7 @@
 
 ---
 
-> [!WARN]
+> [!IMPORTANT]
 > 
 > 本项目完全在OpenAI/Google/Deepseek星塔许愿得来，并未**Review任何代码** 本人不对内容可靠性做任何保证 可能存在未预期的结果
 
@@ -44,7 +44,7 @@
 > 由于iOS沙盒限制, 默认情况下无法写入配置文件 故使用该方案利用官方下载时的路径穿越漏洞来完成配置文件持久化  
 > 若有访问应用沙盒内目录/Documents文件夹权限 可跳过该步骤 直接向内写入`client_config.ini` 内容与Android/Windows相同
 
-> [!WARN]
+> [!CAUTION]
 > 
 > 由于缺乏设备 iOS端完全未测试 可能无法使用
 
