@@ -1,0 +1,78 @@
+name: Sync R2 Patches
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Published patch-YYYYMMDDHHMM tag (empty for newest)"
+        type: string
+        required: false
+  workflow_run:
+    workflows: ["Build Patches and Publish Release"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-r2-patch
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+       vars.CLOUDFLARE_ACCOUNT_ID != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Check R2 configuration
+        env:
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          ACCESS: ${{ secrets.R2_ACCESS_KEY_ID }}
+          SECRET: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [[ -z "$ACCOUNT" || -z "$ACCESS" || -z "$SECRET" ]]; then
+            echo "::error::Set CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY (see cf-proxy/README.md)"
+            exit 1
+          fi
+
+      - name: Select published patch
+        id: patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 .github/scripts/patch_release.py select
+
+      - name: Download release archives and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" != latest ]] || { echo "::error::A versioned release is required"; exit 1; }
+          gh release download "$RELEASE_TAG" --dir dist --pattern versions.json \
+            --pattern 'patch-*.tar.gz' --pattern 'patch-*.tar.gz.sha256'
+
+      - name: Install S3 client
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check 'boto3==1.40.45'
+
+      - name: Verify all platforms and publish to R2
+        env:
+          RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: .venv/bin/python -u .github/scripts/sync_r2.py

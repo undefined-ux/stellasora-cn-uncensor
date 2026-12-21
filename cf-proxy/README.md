@@ -6,7 +6,39 @@
 - `/badge/<platform>.svg` 与 `/badge/<platform>`：直接输出 SVG 徽章或 Shields.io Endpoint JSON（支持 `win` / `windows`、`and` / `android`、`ios`），显示对应平台适配的 CN / INTL 资源版本。
 - `/health`：独立的 JSON 健康检查，不访问 CNB。
 - `/patch/<platform>/<name>.mani`：直接 `302` 重定向至 CNB Raw 地址。
-- `/patch/<platform>/<name>.unity3d`：拉取 CNB Raw 获取 Git LFS 指针并解析 `sha256` 与 `size`，调用 CNB Git LFS Batch API 获取真实下载直链后 `302` 重定向（支持通过 Cloudflare Edge Cache 缓存指针与签名直链）。
+- `/patch/<platform>/<name>.unity3d` 从 CNB Raw 读取 Git LFS 指针，默认按 `LFS_DIRECT_URL_TEMPLATE` 拼接下载地址并返回 302。未配置模板时调用 Batch API。
+- `/r2/patch/<platform>/<filename>` 直接从私有 R2 桶返回清单和资源，支持 `win`、`and`、`ios`、HEAD 和单段 Range 续传。此路径不访问 CNB。
+
+## 开通 R2 镜像
+
+1. 在部署 Worker 的同一 Cloudflare 账户中创建 Standard 存储桶 `stellasora-patches`，使用默认管辖区。保持桶私有，无需启用 r2.dev。部署前先建桶，`wrangler.toml` 已配置 `PATCH_BUCKET` 绑定。
+2. 在 [R2 API Tokens](https://developers.cloudflare.com/r2/api/tokens/) 创建 **Object Read & Write** 凭据，范围仅选此桶。把下表中的值放入 GitHub 仓库 **Settings → Secrets and variables → Actions**。先保存两项 Secret，再配置变量启用自动同步。
+
+   | 类型 | 名称 | 内容 |
+   | --- | --- | --- |
+   | Secret | `R2_ACCESS_KEY_ID` | R2 Access Key ID |
+   | Secret | `R2_SECRET_ACCESS_KEY` | R2 Secret Access Key |
+   | Variable | `CLOUDFLARE_ACCOUNT_ID` | 32 位 Cloudflare Account ID |
+
+3. 在 GitHub Actions 运行 **Sync R2 Patches**。留空 `release_tag` 选择最新正式补丁，也可指定已发布的 `patch-YYYYMMDDHHMM` 版本。指定旧版本会切换线上 R2 内容，下次自动同步会重新选择最新版本。默认分支的构建成功后自动运行。同步使用内置的只读 `GITHUB_TOKEN`，无须额外的 GitHub PAT、CNB 或 Worker 部署令牌。
+4. 按下方步骤部署 Worker。同步工作流只更新桶内容，后续补丁更新无需重新部署。Worker 直接使用桶绑定，无需在 Worker 端保存 S3 密钥。
+5. 访问 `/r2/patch/win/ss_win.mani` 检查 HTTP 200 及 `X-Patch-Version`，将客户端配置改为
+
+   ```json
+   {
+     "PatchResServerUrl": "https://xtlr.genermanium.top/r2/patch"
+   }
+   ```
+
+   使用自建域名时替换主机名。切回 CNB 时把路径改回 `/patch`。
+
+### 同步、缓存和用量
+
+同步任务校验三个归档的 SHA-256、清单版本及每个资源的 MD5 和大小。相同内容只上传一次。全部上传成功后，单次写入 `stella-patch/v1/current.json` 切换三个平台。同步任务独占 `stella-patch/v1/blobs/`，发布后会清理该目录中不再使用的 64 位小写十六进制哈希对象。不要让其他工具写入同一前缀。上传中断留下的对象会在下次成功同步时复用或清理。
+
+Worker 每次先读取当前索引。完整资源按 SHA-256 在边缘缓存 7 天，清单不缓存。缓存命中仍会消耗 Worker 请求和一次 R2 索引读取，未命中的 GET 还会读取一次文件。新旧版本在同步过程中可能同时占用空间。参见 [R2 计费](https://developers.cloudflare.com/r2/pricing/)。
+
+索引未发布或 R2 不可用时返回 503，文件不在索引中时返回 404。发布切换期间，已取得旧清单的客户端可能需要重启以刷新清单。
 
 ## 配置与部署
 

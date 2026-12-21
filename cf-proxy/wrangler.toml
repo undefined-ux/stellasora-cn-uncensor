@@ -2,6 +2,10 @@ name = "stellasora-patch-proxy"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
+[[r2_buckets]]
+binding = "PATCH_BUCKET"
+bucket_name = "stellasora-patches"
+
 # Only bootstrap or repair a missing alarm. The alarm owns the check interval.
 [triggers]
 crons = ["*/5 * * * *"]

@@ -1,4 +1,5 @@
 import { badgeResponse, statusPage } from "./status.js";
+import { serveR2Patch } from "./r2.js";
 export { PatchCheckScheduler } from "./scheduler.js";
 
 const ROUTE_RE = /^\/patch\/(win|and|ios)\/([A-Za-z0-9._-]+)$/;
@@ -258,7 +259,7 @@ async function resolveLfsDownloadUrl(env, route, pointer, fetchImpl) {
   return { ok: true, href: download.href, ttl: effectiveTtl };
 }
 
-export async function handleRequest(request, env = {}, fetchImpl = fetch) {
+export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonResponse({ error: "Method Not Allowed" }, 405);
   }
@@ -292,9 +293,13 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     return res || jsonResponse({ error: "Not Found" }, 404);
   }
 
-  const route = parsePatchRoute(url.pathname);
+  const useR2 = url.pathname.startsWith("/r2/patch/");
+  const route = parsePatchRoute(useR2 ? url.pathname.slice(3) : url.pathname);
   if (!route) {
     return jsonResponse({ error: "Not Found" }, 404);
+  }
+  if (useR2) {
+    return serveR2Patch(request, route, env.PATCH_BUCKET, ctx);
   }
 
   if (route.isManifest) {
@@ -338,7 +343,7 @@ export default {
     if (!response.ok) throw new Error(`Failed to initialize patch check alarm (${response.status})`);
   },
 
-  fetch(request, env) {
-    return handleRequest(request, env);
+  fetch(request, env, ctx) {
+    return handleRequest(request, env, fetch, ctx);
   },
 };
