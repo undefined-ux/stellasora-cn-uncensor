@@ -2,21 +2,35 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 import fnmatch
-import math
 import json
 from pathlib import Path
 import re
 import threading
 from typing import Any, Callable
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageDraw
 import UnityPy
 
 from .cdn import PLATFORMS, CdnClient, IndexedFile, RegionSnapshot
-from .classifier import classify_bundle_family
-from .unity_fs import TextureInfo, inspect_container_paths, inspect_textures
+from .classifier import _spec_compatible, classify_bundle_family
+from .unity_fs import (
+    TextureInfo,
+    TexturePairDecoder,
+    _read_bundle,
+    bundle_read_scope,
+    inspect_container_paths,
+    inspect_textures,
+)
+from .visual_diff import (
+    VisualDiffMetrics,
+    _flatten_alpha_for_display,
+    build_diff_heatmap,
+    compute_visual_diff_metrics,
+    is_reencode_noise,
+)
 
 NON_ART_FILENAMES = {
     "and.unity3d",
@@ -49,21 +63,6 @@ UI_LOCALIZATION_SUBSTRINGS = (
     "title_logo",
     "fx_ui_",
 )
-
-BBOX_DIFF_THRESHOLD = 8
-
-
-@dataclass(frozen=True)
-class VisualDiffMetrics:
-    cn_size: tuple[int, int]
-    foreign_size: tuple[int, int]
-    resized_for_compare: bool
-    mean_abs_diff: float
-    max_abs_diff: int
-    psnr_db: float
-    changed_pixel_ratio: float
-    changed_bbox: tuple[int, int, int, int] | None  # (x0, y0, x1, y1)
-    bbox_area_ratio: float
 
 
 @dataclass
@@ -149,7 +148,7 @@ def parse_reverse_dependency_graph(root_manifest_bundle_bytes: bytes) -> dict[st
 
 
 def _container_path_by_pid(bundle_bytes: bytes) -> dict[int, str]:
-    env = UnityPy.load(bundle_bytes)
+    env = _read_bundle(bundle_bytes)
     mapping: dict[int, str] = {}
     for obj in env.objects:
         if obj.type.name == "AssetBundle":
@@ -254,107 +253,6 @@ def pair_textures_accurate(
     return pairs, cn_only, f_only
 
 
-def _flatten_alpha_for_display(img: Image.Image, bg_rgb: tuple[int, int, int] = (32, 34, 40)) -> Image.Image:
-    rgba = img.convert("RGBA")
-    bg = Image.new("RGBA", rgba.size, (*bg_rgb, 255))
-    return Image.alpha_composite(bg, rgba).convert("RGB")
-
-
-def _zero_rgb_where_transparent(img: Image.Image) -> Image.Image:
-    """Zero out hidden RGB garbage where alpha == 0 so invisible pixels never pollute diff metrics."""
-    rgba = img.convert("RGBA")
-    r, g, b, a = rgba.split()
-    vis_mask = a.point(lambda v: 255 if v > 0 else 0, mode="L")
-    zero = Image.new("L", rgba.size, 0)
-    r = Image.composite(r, zero, vis_mask)
-    g = Image.composite(g, zero, vis_mask)
-    b = Image.composite(b, zero, vis_mask)
-    return Image.merge("RGBA", (r, g, b, a))
-
-
-def compute_visual_diff_metrics(
-    cn_img: Image.Image,
-    foreign_img: Image.Image,
-    diff_threshold: int = BBOX_DIFF_THRESHOLD,
-) -> tuple[VisualDiffMetrics, Image.Image]:
-    """
-    Compare decoded CN and Foreign RGBA images (ignoring hidden RGB noise where both pixels
-    are fully transparent) and compute deterministic pixel metrics + visual difference heatmap.
-    """
-    cn_rgba = _zero_rgb_where_transparent(cn_img)
-    f_rgba = _zero_rgb_where_transparent(foreign_img)
-    cn_size = cn_rgba.size
-    f_size = f_rgba.size
-    resized = cn_size != f_size
-    if resized:
-        f_cmp = f_rgba.resize(cn_size, Image.Resampling.LANCZOS)
-    else:
-        f_cmp = f_rgba
-
-    diff_rgba = ImageChops.difference(cn_rgba, f_cmp)
-    r, g, b, a = diff_rgba.split()
-    # Per-pixel max channel absolute difference (0..255)
-    max_rg = ImageChops.lighter(r, g)
-    max_ba = ImageChops.lighter(b, a)
-    max_chan = ImageChops.lighter(max_rg, max_ba)
-
-    hist = max_chan.histogram()  # 256 bins
-    total_pixels = cn_size[0] * cn_size[1]
-    if total_pixels == 0:
-        metrics = VisualDiffMetrics(cn_size, f_size, resized, 0.0, 0, 99.0, 0.0, None, 0.0)
-        return metrics, _flatten_alpha_for_display(cn_rgba)
-
-    max_abs = 0
-    for v in range(255, -1, -1):
-        if hist[v] > 0:
-            max_abs = v
-            break
-
-    sum_diff = sum(v * cnt for v, cnt in enumerate(hist))
-    mean_abs = sum_diff / total_pixels
-    changed_pixels = sum(hist[v] for v in range(diff_threshold + 1, 256))
-    changed_ratio = changed_pixels / total_pixels
-
-    # MSE across all 4 channels for PSNR
-    ch_mse_sum = 0.0
-    for ch in (r, g, b, a):
-        ch_hist = ch.histogram()
-        ch_mse_sum += sum((v * v) * cnt for v, cnt in enumerate(ch_hist))
-    mse = ch_mse_sum / (total_pixels * 4.0)
-    psnr = 99.0 if mse <= 1e-9 else 10.0 * math.log10((255.0 * 255.0) / mse)
-
-    # Mask of significantly changed pixels -> bounding box
-    mask = max_chan.point(lambda v: 255 if v > diff_threshold else 0, mode="L")
-    bbox = mask.getbbox()
-    if bbox is not None:
-        bx0, by0, bx1, by1 = bbox
-        bbox_area_ratio = ((bx1 - bx0) * (by1 - by0)) / total_pixels
-    else:
-        bbox_area_ratio = 0.0
-
-    # Build red-highlighted heatmap overlaid on dimmed alpha-flattened CN image
-    dim_cn = _flatten_alpha_for_display(cn_rgba).point(lambda v: int(v * 0.35))
-    amp = max_chan.point(lambda v: min(255, v * 4) if v > diff_threshold else 0, mode="L")
-    red_layer = Image.new("RGB", cn_size, (255, 48, 48))
-    heatmap = Image.composite(red_layer, dim_cn, amp)
-    if bbox is not None:
-        draw = ImageDraw.Draw(heatmap)
-        draw.rectangle(bbox, outline=(255, 230, 0), width=max(2, min(cn_size) // 200))
-
-    metrics = VisualDiffMetrics(
-        cn_size=cn_size,
-        foreign_size=f_size,
-        resized_for_compare=resized,
-        mean_abs_diff=round(mean_abs, 3),
-        max_abs_diff=max_abs,
-        psnr_db=round(psnr, 2),
-        changed_pixel_ratio=round(changed_ratio, 5),
-        changed_bbox=bbox,
-        bbox_area_ratio=round(bbox_area_ratio, 5),
-    )
-    return metrics, heatmap
-
-
 def render_triage_previews(
     cn_img: Image.Image,
     foreign_img: Image.Image,
@@ -389,7 +287,7 @@ def render_triage_previews(
     draw.text((pw + pad * 2, 6), f"INTL ({metrics.foreign_size[0]}x{metrics.foreign_size[1]})", fill=(230, 230, 230))
     draw.text(
         (pw * 2 + pad * 3, 6),
-        f"DIFF px={metrics.changed_pixel_ratio*100:.2f}% PSNR={metrics.psnr_db}dB",
+        f"DIFF px={metrics.changed_pixel_ratio*100:.2f}% PSNR={metrics.psnr_db:.2f}dB",
         fill=(255, 220, 100),
     )
 
@@ -425,18 +323,6 @@ def render_triage_previews(
     return True, wrote_crop
 
 
-def _decode_textures_by_pid(bundle_bytes: bytes, target_pids: set[int]) -> dict[int, Image.Image]:
-    if not target_pids:
-        return {}
-    env = UnityPy.load(bundle_bytes)
-    out: dict[int, Image.Image] = {}
-    for obj in env.objects:
-        if obj.type.name == "Texture2D" and int(obj.path_id) in target_pids:
-            d = obj.read()
-            out[int(obj.path_id)] = d.image
-    return out
-
-
 def _safe_filename(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:120]
 
@@ -451,6 +337,7 @@ def _preview_stem(tex_name: str, container_path: str, path_id: int) -> str:
     return _safe_filename(f"{tex_name}_{path_id & 0xFFFF:04x}")
 
 
+@bundle_read_scope()
 def probe_unknown_bundle(
     name: str,
     layer: str,
@@ -503,13 +390,7 @@ def probe_unknown_bundle(
 
     for c, f in diff_pairs:
         cpath = cn_cp.get(c.path_id, "")
-        spec_eq = (c.width, c.height, c.texture_format, c.mip_count, c.raw_len) == (
-            f.width,
-            f.height,
-            f.texture_format,
-            f.mip_count,
-            f.raw_len,
-        )
+        spec_eq = _spec_compatible(c, f)
         cn_spec = f"{c.width}x{c.height} fmt={c.texture_format} mips={c.mip_count} len={c.raw_len}"
         f_spec = f"{f.width}x{f.height} fmt={f.texture_format} mips={f.mip_count} len={f.raw_len}"
         if not is_cen_l2d and is_ui_localization_noise(c.name, cpath):
@@ -531,62 +412,57 @@ def probe_unknown_bundle(
     # Stage 3: decode remaining visual candidates & compute pixel metrics + 3-panel heatmaps
     suspected_items: list[TextureDiscoveryItem] = []
     if visual_candidates:
-        cn_imgs = _decode_textures_by_pid(cn_bytes, {c.path_id for c, _, _ in visual_candidates})
-        f_imgs = _decode_textures_by_pid(foreign_bytes, {f.path_id for _, f, _ in visual_candidates})
+        decoder = TexturePairDecoder(cn_bytes, foreign_bytes)
         used_stems: set[str] = set()
 
         for c, f, cpath in visual_candidates:
-            spec_eq = (c.width, c.height, c.texture_format, c.mip_count, c.raw_len) == (
-                f.width,
-                f.height,
-                f.texture_format,
-                f.mip_count,
-                f.raw_len,
-            )
+            spec_eq = _spec_compatible(c, f)
             cn_spec = f"{c.width}x{c.height} fmt={c.texture_format} mips={c.mip_count} len={c.raw_len}"
             f_spec = f"{f.width}x{f.height} fmt={f.texture_format} mips={f.mip_count} len={f.raw_len}"
-            c_img = cn_imgs.get(c.path_id)
-            f_img = f_imgs.get(f.path_id)
             metrics = None
             preview_rel = None
             crop_rel = None
 
-            if c_img is not None and f_img is not None:
-                metrics, heatmap = compute_visual_diff_metrics(c_img, f_img)
-                is_reencode_noise = (
-                    not is_cen_l2d
-                    and not metrics.resized_for_compare
-                    and (metrics.changed_pixel_ratio < 0.0005 or (metrics.psnr_db > 45.0 and metrics.max_abs_diff <= 12))
-                )
-                if is_reencode_noise:
-                    filtered_items.append(
-                        TextureDiscoveryItem(
-                            texture_name=c.name,
-                            foreign_texture_name=f.name,
-                            container_path=cpath,
-                            triage="reencode_noise",
-                            spec_compatible=spec_eq,
-                            cn_spec=cn_spec,
-                            foreign_spec=f_spec,
-                            metrics=metrics,
-                            reason=f"Imperceptible re-encode jitter (changed={metrics.changed_pixel_ratio*100:.4f}%, PSNR={metrics.psnr_db}dB)",
+            with decoder.open(c.path_id, f.path_id) as images:
+                if images is not None:
+                    c_img, f_img = images
+                    metrics, _ = compute_visual_diff_metrics(c_img, f_img, build_heatmap=False)
+                    is_noise = spec_eq and not is_cen_l2d and is_reencode_noise(metrics)
+                    if is_noise:
+                        filtered_items.append(
+                            TextureDiscoveryItem(
+                                texture_name=c.name,
+                                foreign_texture_name=f.name,
+                                container_path=cpath,
+                                triage="reencode_noise",
+                                spec_compatible=spec_eq,
+                                cn_spec=cn_spec,
+                                foreign_spec=f_spec,
+                                metrics=metrics,
+                                reason=(
+                                    f"Imperceptible re-encode jitter (changed={metrics.changed_pixel_ratio*100:.4f}%, "
+                                    f"PSNR={metrics.psnr_db:.2f}dB)"
+                                ),
+                            )
                         )
-                    )
-                    continue
+                        continue
 
-                if export_previews and triage_dir is not None:
-                    safe_b = _safe_filename(name)
-                    stem = _preview_stem(c.name, cpath, c.path_id)
-                    if stem in used_stems:
-                        stem = f"{stem}_{c.path_id & 0xFFFF:04x}"
-                    used_stems.add(stem)
-                    triptych_path = triage_dir / safe_b / f"{stem}.diff.png"
-                    crop_path = triage_dir / safe_b / f"{stem}.crop.png"
-                    ok, wrote_crop = render_triage_previews(c_img, f_img, heatmap, metrics, triptych_path, crop_path)
-                    if ok:
-                        preview_rel = f"triage/{safe_b}/{stem}.diff.png"
-                    if wrote_crop:
-                        crop_rel = f"triage/{safe_b}/{stem}.crop.png"
+                    if export_previews and triage_dir is not None:
+                        safe_b = _safe_filename(name)
+                        stem = _preview_stem(c.name, cpath, c.path_id)
+                        if stem in used_stems:
+                            stem = f"{stem}_{c.path_id & 0xFFFF:04x}"
+                        used_stems.add(stem)
+                        triptych_path = triage_dir / safe_b / f"{stem}.diff.png"
+                        crop_path = triage_dir / safe_b / f"{stem}.crop.png"
+                        with closing(build_diff_heatmap(c_img, f_img, metrics)) as heatmap:
+                            ok, wrote_crop = render_triage_previews(
+                                c_img, f_img, heatmap, metrics, triptych_path, crop_path
+                            )
+                        if ok:
+                            preview_rel = f"triage/{safe_b}/{stem}.diff.png"
+                        if wrote_crop:
+                            crop_rel = f"triage/{safe_b}/{stem}.crop.png"
 
             suspected_items.append(
                 TextureDiscoveryItem(
@@ -1110,7 +986,7 @@ def run_discover(
             for it in r.suspected_items:
                 m = it.metrics
                 m_str = (
-                    f"changed={m.changed_pixel_ratio*100:.2f}%, PSNR={m.psnr_db}dB, maxDiff={m.max_abs_diff}, bbox={m.changed_bbox}"
+                    f"changed={m.changed_pixel_ratio*100:.2f}%, PSNR={m.psnr_db:.2f}dB, maxDiff={m.max_abs_diff}, bbox={m.changed_bbox}"
                     if m
                     else "no-metrics"
                 )

@@ -27,16 +27,16 @@ out/site/
         └── *.unity3d
 ```
 
-### Rust 差分合并
+### Rust 差分合并和像素统计
 
 CNB 仅在有待更新平台时构建 `native/` 下的 PyO3 模块。同步任务在三个平台间共享一个 Rayon 线程池，大小取自 `--workers`。日志中的 `BSDIFF backend` 标记实际后端。缺少模块时本地使用 Python 实现，原生合并失败会直接报错。
 
-本地安装 Rust 工具链后，在 `patch-builder` 目录执行：
+本地安装 Rust 1.88 或更高版本后，在 `patch-builder` 目录执行：
 
 ```bash
 uv sync --frozen
 uv pip install --no-deps ./native
-uv run --no-sync python -c "import stella_bsmerge; print(stella_bsmerge.merge.__text_signature__)"
+uv run --no-sync python -c "import stella_bsmerge; print(stella_bsmerge.rgba_diff_stats.__text_signature__)"
 uv run --no-sync pytest -q
 ```
 
@@ -62,6 +62,25 @@ Rayon 自行调度各条链，返回的 `list[bytes]` 保持输入顺序。合�
 构建器每批最多提交 8 对国服和国际服资源，按还原后合计 96 MiB 分批，超出目标的单对资源独立处理。Unity 处理当前批时，后台预取下一批。已还原的缓存和批内重复内容不会重复合并。日志中的 `native_batches` 和 `native_chains` 分别统计实际调用次数和差分链数，原生路径的 `bsdiff_worker_s` 累加各批调用耗时。旧版扩展缺少批量接口时会使用 Python 后端。
 
 `threads` 为 1–256 的 u64。调用期间释放 GIL，每个补丁的三个 BZip2 流可并行解压，同一条链按顺序合并。多个 Python 线程可并发调用同一 `Merger`。单个输入文件、输出文件和解压块各限制为 512 MiB。CI 同时检查中间目标 MD5 和最终资源的长度及 MD5。
+
+### 纹理噪点过滤
+
+构建默认开启像素比较。使用 `--policy` 传入以下 JSON 可调整阈值。将 `filter_reencode_noise` 设为布尔值 `false` 可恢复仅按原始字节差异筛选的行为，字符串 `"false"` 会报错。
+
+```json
+{
+  "filter_reencode_noise": true,
+  "noise_pixel_diff_threshold": 8,
+  "noise_max_changed_ratio": 0.0005,
+  "noise_min_psnr_db": 45.0,
+  "noise_max_abs_diff": 12
+}
+```
+
+- 两侧纹理通过规格检查后，UnityPy 逐对解码最高分辨率的 mip，比较预乘 RGB 及 Alpha。格式、尺寸、mip 数量或流规格不兼容的候选，以及解码失败的候选，保留原有处理策略。像素比较不逐级验证其余 mip。
+- 按每像素四通道最大绝对差值判断变化，默认大于 8 计为变化。PSNR 严格大于 45 dB，且变化占比小于 0.05% 或全图最大差值不超过 12 时，候选可判为噪点。计算使用完整精度。
+- 为保留大图中的局部修改，从左上角起按 8×8 分块。任一块内至少有 16 个像素的差值超过 `noise_max_abs_diff` 时，保留该纹理。边缘不足一块时仍按实际像素计数。
+- `stella_bsmerge` 0.3.0 起提供 `rgba_diff_stats`，在释放 GIL 后单次扫描两张 RGBA 图。未装扩展或扩展版本较旧时自动使用 Pillow。两条路径共用 Python 判定逻辑。`discover` 仅在导出待审纹理预览时生成热力图。
 
 ### 下载并发
 

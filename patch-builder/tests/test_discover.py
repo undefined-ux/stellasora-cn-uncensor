@@ -76,3 +76,33 @@ def test_visual_diff_metrics_and_triage_preview(tmp_path: Path) -> None:
     ok, wrote_crop = render_triage_previews(cn_img, intl_img, heatmap, m_diff, triptych, crop)
     assert ok and triptych.is_file()
     assert wrote_crop and crop.is_file()
+
+
+def test_discover_generates_heatmaps_only_for_exported_real_edits(monkeypatch, tmp_path: Path) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from stella_builder import discover
+
+    cn = [_tex("sky", 1, "a"), _tex("cloud", 2, "b")]
+    other = [_tex("sky", 11, "c"), _tex("cloud", 12, "d")]
+    monkeypatch.setattr(discover, "inspect_container_paths", lambda _: [])
+    monkeypatch.setattr(discover, "_container_path_by_pid", lambda _: {})
+    monkeypatch.setattr(discover, "inspect_textures", lambda data: (cn if data == b"cn" else other, {}))
+    black = Image.new("RGBA", (256, 256), "black")
+    white = Image.new("RGBA", black.size, "white")
+    decoder = SimpleNamespace(open=lambda c, f: nullcontext((black, black if c == 1 else white)))
+    monkeypatch.setattr(discover, "TexturePairDecoder", lambda *_: decoder)
+    calls = []
+    render = discover.build_diff_heatmap
+
+    def count_heatmap(a, b, m):
+        calls.append(m.max_abs_diff)
+        return render(a, b, m)
+
+    monkeypatch.setattr(discover, "build_diff_heatmap", count_heatmap)
+    for export in (False, True):
+        report = discover.probe_unknown_bundle("n", "PS", b"cn", b"intl", [], tmp_path, export)
+        assert [item.texture_name for item in report.filtered_items] == ["sky"]
+        assert [item.texture_name for item in report.suspected_items] == ["cloud"]
+        assert calls == ([255] if export else [])
