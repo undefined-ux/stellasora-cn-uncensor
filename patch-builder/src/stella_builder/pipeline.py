@@ -348,7 +348,9 @@ def _run_build_pipeline_impl(
         else:
             log(f"      [{done}/{total_cands}] SKIP   {cand.layer:2s} {cand.name:<38s} ({plan.reason})")
 
-    state_lock = threading.Lock()
+    # add_done_callback can run inline under this lock if a fast candidate
+    # finishes before registration. Its completion handler takes the same lock.
+    state_lock = threading.RLock()
     all_done_cond = threading.Condition(state_lock)
     manifest_ready = threading.Event()
     if not manifest_pending:

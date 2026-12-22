@@ -160,3 +160,28 @@ def test_update_all_with_new_version(site):
         snapshot = patch_server.verify_platform(site / "patch" / code, code)
         assert snapshot["version"] == 11
         assert snapshot["bundles"] == 1
+
+
+def test_candidate_completed_before_callback_registration(site, monkeypatch):
+    from concurrent.futures import Future
+    from threading import Thread
+
+    def immediate_submit(self, fn, *args, **kwargs):
+        future = Future()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+    monkeypatch.setattr(pipeline.ThreadPoolExecutor, "submit", immediate_submit)
+    result = Future()
+
+    def run():
+        try:
+            result.set_result(build(1, "--platform", "win"))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # Bound the wait even if callback registration starts deadlocking again.
+    thread = Thread(target=run, daemon=True)
+    thread.start()
+    assert result.result(timeout=5) == 0
+    thread.join(timeout=1)
