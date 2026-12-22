@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Callable
+from typing import Callable, Iterator
 
 from .cdn import PLATFORMS
 from .manifest import parse_manifest
@@ -85,6 +87,24 @@ def verify_platform(folder: Path, platform: str) -> dict:
             "bundles": len(seen), "bytes": total, "manifest": f"patch/{platform}/{path.name}"}
 
 
+@contextmanager
+def _build_stage(out_dir: Path) -> Iterator[Path]:
+    tmp = TemporaryDirectory(dir=out_dir, prefix=".build-")
+    try:
+        yield Path(tmp.name)
+    finally:
+        # Windows may still report a nonempty directory just after removing its
+        # children. Retry cleanup only, never publication or rollback.
+        for attempt in range(3):
+            try:
+                tmp.cleanup()
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 145 or attempt == 2:
+                    raise
+                time.sleep(0.05)
+
+
 def build_site(out_dir: Path, platforms: tuple[str, ...], version: int | dict[str, int],
                build: Callable, *, parallelism: int = 1) -> list[dict]:
     """Stage every requested platform before touching the current release."""
@@ -98,8 +118,7 @@ def build_site(out_dir: Path, platforms: tuple[str, ...], version: int | dict[st
             if patch_version(current.res_ver) >= versions[code]:
                 raise VerificationError(f"{code}: patch version must exceed {current.res_ver}")
     root.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=out_dir, prefix=".build-") as tmp:
-        stage = Path(tmp)
+    with _build_stage(out_dir) as stage:
 
         def stage_platform(code: str) -> dict:
             folder = stage / code

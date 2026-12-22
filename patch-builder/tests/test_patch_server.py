@@ -185,3 +185,23 @@ def test_candidate_completed_before_callback_registration(site, monkeypatch):
     thread.start()
     assert result.result(timeout=5) == 0
     thread.join(timeout=1)
+
+
+def test_transient_stage_cleanup_error_preserves_original_failure(tmp_path, monkeypatch):
+    cleanup = patch_server.TemporaryDirectory.cleanup
+    calls = []
+
+    def delayed_cleanup(tmp):
+        calls.append(tmp.name)
+        if len(calls) == 1:
+            exc = OSError("directory not empty")
+            exc.winerror = 145
+            raise exc
+        cleanup(tmp)
+
+    monkeypatch.setattr(patch_server.TemporaryDirectory, "cleanup", delayed_cleanup)
+    with pytest.raises(PermissionError, match="locked"):
+        with patch_server._build_stage(tmp_path) as stage:
+            raise PermissionError("locked")
+    assert calls == [str(stage), str(stage)]
+    assert not stage.exists()
