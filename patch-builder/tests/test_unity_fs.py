@@ -41,3 +41,36 @@ def test_pptr_scan_keeps_missing_and_dynamic_schemas_and_mixed_arrays(monkeypatc
     result = fs.inspect_bundle_pptrs("test", b"bundle")
     assert result.own_path_ids == frozenset(objects)
     assert result.external_refs == {"CAB-other": frozenset([100, 200, 300, 400])}
+
+
+def test_pair_decoder_releases_both_images_and_partial_failures(monkeypatch):
+    active = []
+    loads = []
+
+    def read(pid):
+        if pid == 12:
+            raise ValueError("unsupported codec")
+        active.append(pid)
+        return NS(image=NS(close=lambda: active.remove(pid)))
+
+    def load(data):
+        loads.append(data)
+        ids = [1, 2] if data == b"cn" else [11, 12]
+        return NS(objects=[NS(type=NS(name="Texture2D"), path_id=i, read=lambda i=i: read(i)) for i in ids])
+
+    monkeypatch.setattr(fs.UnityPy, "load", load)
+    with fs.bundle_read_scope():
+        fs._read_bundle(b"cn")
+        decoder = fs.TexturePairDecoder(b"cn", b"intl")
+        assert not active
+        with decoder.open(1, 11) as pair:
+            assert pair and active == [1, 11]
+        assert not active
+        with decoder.open(2, 12) as pair:
+            assert pair is None
+        assert not active
+        with pytest.raises(RuntimeError):
+            with decoder.open(1, 11):
+                raise RuntimeError("comparison failed")
+        assert not active
+    assert loads == [b"cn", b"intl"]

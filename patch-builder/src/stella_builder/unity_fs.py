@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import zlib
 
+from PIL import Image
 import UnityPy
 from UnityPy.files.BundleFile import BundleFile
 from UnityPy.streams import EndianBinaryReader
@@ -439,6 +441,33 @@ def rewrite_l2d_noncen_to_cen(foreign_bytes: bytes) -> bytes:
             new_nodes.append((name, n_flags, bytes(f.save())))
 
     return surgical_repack_unityfs(foreign_bytes, new_nodes)
+
+
+class TexturePairDecoder:
+    """Index the two bundles once and own decoded image buffers for one pair at a time."""
+
+    def __init__(self, cn_bytes: bytes, foreign_bytes: bytes):
+        self._cn = self._index(cn_bytes)
+        self._foreign = self._index(foreign_bytes)
+
+    @staticmethod
+    def _index(data: bytes):
+        env = _read_bundle(data)
+        return {int(obj.path_id): obj for obj in env.objects if obj.type.name == "Texture2D"}
+
+    @contextmanager
+    def open(self, cn_pid: int, foreign_pid: int) -> Iterator[tuple[Image.Image, Image.Image] | None]:
+        with ExitStack() as stack:
+            try:
+                cn = self._cn[cn_pid].read().image
+                stack.callback(cn.close)
+                foreign = self._foreign[foreign_pid].read().image
+                stack.callback(foreign.close)
+            except Exception:
+                # Unsupported codecs or missing PIDs must never turn into a noise classification.
+                yield None
+                return
+            yield cn, foreign
 
 
 def export_texture_png(bundle_bytes: bytes, texture_name: str, out_path: Path) -> bool:
