@@ -1,4 +1,5 @@
-//! Native BSDIFF40 reconstruction.
+//! Native BSDIFF40 reconstruction and texture comparison.
+mod visual_diff;
 use bzip2::read::BzDecoder;
 use md5::{Digest, Md5};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
@@ -222,6 +223,7 @@ fn merge(py: Python<'_>, path: Vec<String>, threads: u64) -> PyResult<Bound<'_, 
 #[pymodule]
 fn stella_bsmerge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Merger>()?;
+    m.add_function(wrap_pyfunction!(visual_diff::rgba_diff_stats, m)?)?;
     m.add_function(wrap_pyfunction!(merge, m)?)?;
     Ok(())
 }

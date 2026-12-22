@@ -51,7 +51,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY --from=native-builder /wheels /tmp/wheels
 RUN uv pip install --python /app/.venv/bin/python --no-deps /tmp/wheels/*.whl \
     && rm -rf /tmp/wheels \
-    && /app/.venv/bin/python -c "from stella_bsmerge import Merger; assert Merger(1).merge_many([]) == []"
+    && /app/.venv/bin/python -c "from stella_bsmerge import Merger, rgba_diff_stats; assert Merger(1).merge_many([]) == []; assert rgba_diff_stats(bytes(4), bytes(4), 1, 8, 12)[0] == 0"
 
 ENTRYPOINT ["stella-builder"]
 CMD ["--help"]
