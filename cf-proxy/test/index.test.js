@@ -141,14 +141,14 @@ test("parseLfsPointer parses valid pointer and rejects non-pointer text", () => 
   assert.equal(parseLfsPointer("not a pointer"), null);
 });
 
-test("manifest route returns 302 directly to CNB raw URL", async () => {
+test("CNB manifest route returns 302 directly to CNB raw URL", async () => {
   let called = false;
   const fakeFetch = async () => {
     called = true;
     throw new Error("should not fetch upstream for .mani");
   };
   const res = await handleRequest(
-    new Request("https://proxy.example.com/patch/win/ss_win.mani"),
+    new Request("https://proxy.example.com/cnb/patch/win/ss_win.mani"),
     ENV,
     fakeFetch,
   );
@@ -161,7 +161,7 @@ test("manifest route returns 302 directly to CNB raw URL", async () => {
   assert.equal(res.headers.get("Cache-Control"), "no-store");
 });
 
-test("unity3d route parses LFS pointer SHA256 and 302 redirects to LFS download href", async () => {
+test("CNB unity3d route parses LFS pointer SHA256 and 302 redirects to LFS download href", async () => {
   const calls = [];
   const fakeFetch = async (url, init) => {
     calls.push({ url, method: init?.method, body: init?.body });
@@ -195,7 +195,7 @@ test("unity3d route parses LFS pointer SHA256 and 302 redirects to LFS download 
   };
 
   const res = await handleRequest(
-    new Request("https://proxy.example.com/patch/win/char_2d_10801.unity3d"),
+    new Request("https://proxy.example.com/cnb/patch/win/char_2d_10801.unity3d"),
     ENV,
     fakeFetch,
   );
@@ -217,7 +217,7 @@ test("LFS_DIRECT_URL_TEMPLATE skips Batch API and redirects using SHA256 with ?n
   };
 
   const res = await handleRequest(
-    new Request("https://proxy.example.com/patch/and/char_2d_10801.unity3d"),
+    new Request("https://proxy.example.com/cnb/patch/and/char_2d_10801.unity3d"),
     { ...ENV, LFS_DIRECT_URL_TEMPLATE: "{base}/{repo}/-/lfs/{sha256}" },
     fakeFetch,
   );
@@ -242,14 +242,21 @@ test("appendNameQuery preserves presigned URLs and existing name params", () => 
 test("returns 404 when upstream file does not exist and 405 for POST", async () => {
   const fakeFetch = async () => new Response("Not Found", { status: 404 });
   const notFound = await handleRequest(
-    new Request("https://proxy.example.com/patch/win/missing.unity3d"),
+    new Request("https://proxy.example.com/cnb/patch/win/missing.unity3d"),
     ENV,
     fakeFetch,
   );
   assert.equal(notFound.status, 404);
 
+  const invalidCnbPrefix = await handleRequest(
+    new Request("https://proxy.example.com/cnb/win/ss_win.mani"),
+    ENV,
+    fakeFetch,
+  );
+  assert.equal(invalidCnbPrefix.status, 404);
+
   const methodNotAllowed = await handleRequest(
-    new Request("https://proxy.example.com/patch/win/ss_win.mani", { method: "POST" }),
+    new Request("https://proxy.example.com/cnb/patch/win/ss_win.mani", { method: "POST" }),
     ENV,
     fakeFetch,
   );

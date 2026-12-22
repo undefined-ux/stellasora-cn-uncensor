@@ -1,13 +1,13 @@
 # Stella Sora Patch Cloudflare Worker Proxy
 
-将游戏的 `PatchResServerUrl` 请求代理到 CNB 仓库：
+将游戏的 `PatchResServerUrl` 请求代理到 R2 存储桶或 CNB 仓库：
 
 - `/`：HTML 状态页，显示 GitHub Actions 构建状态、各端补丁版本与 CN/INTL 对应版本，并通过平台 Tab 展示对应端使用说明。页面可缓存 30 秒。
 - `/badge/<platform>.svg` 与 `/badge/<platform>`：直接输出 SVG 徽章或 Shields.io Endpoint JSON（支持 `win` / `windows`、`and` / `android`、`ios`），显示对应平台适配的 CN / INTL 资源版本。
 - `/health`：独立的 JSON 健康检查，不访问 CNB。
-- `/patch/<platform>/<name>.mani`：直接 `302` 重定向至 CNB Raw 地址。
-- `/patch/<platform>/<name>.unity3d` 从 CNB Raw 读取 Git LFS 指针，默认按 `LFS_DIRECT_URL_TEMPLATE` 拼接下载地址并返回 302。未配置模板时调用 Batch API。
-- `/r2/patch/<platform>/<filename>` 直接从私有 R2 桶返回清单和资源，支持 `win`、`and`、`ios`、HEAD 和单段 Range 续传。此路径不访问 CNB。
+- `/patch/<platform>/<filename>` 与 `/r2/patch/<platform>/<filename>`：直接从私有 R2 桶返回清单和资源，支持 `win`、`and`、`ios`、HEAD 和单段 Range 续传。此路径不访问 CNB。
+- `/cnb/patch/<platform>/<name>.mani`：直接 `302` 重定向至 CNB Raw 地址。
+- `/cnb/patch/<platform>/<name>.unity3d`：从 CNB Raw 读取 Git LFS 指针，默认按 `LFS_DIRECT_URL_TEMPLATE` 拼接下载地址并返回 302。未配置模板时调用 Batch API。
 
 ## 开通 R2 镜像
 
@@ -22,15 +22,15 @@
 
 3. 在 GitHub Actions 运行 **Sync R2 Patches**。留空 `release_tag` 选择最新正式补丁，也可指定已发布的 `patch-YYYYMMDDHHMM` 版本。指定旧版本会切换线上 R2 内容，下次自动同步会重新选择最新版本。默认分支的构建成功后自动运行。同步使用内置的只读 `GITHUB_TOKEN`，无须额外的 GitHub PAT、CNB 或 Worker 部署令牌。
 4. 按下方步骤部署 Worker。同步工作流只更新桶内容，后续补丁更新无需重新部署。Worker 直接使用桶绑定，无需在 Worker 端保存 S3 密钥。
-5. 访问 `/r2/patch/win/ss_win.mani` 检查 HTTP 200 及 `X-Patch-Version`，将客户端配置改为
+5. 访问 `/patch/win/ss_win.mani`（或 `/r2/patch/win/ss_win.mani`）检查 HTTP 200 及 `X-Patch-Version`，将客户端配置设为
 
    ```json
    {
-     "PatchResServerUrl": "https://xtlr.genermanium.top/r2/patch"
+     "PatchResServerUrl": "https://xtlr.genermanium.top/patch"
    }
    ```
 
-   使用自建域名时替换主机名。切回 CNB 时把路径改回 `/patch`。
+   使用自建域名时替换主机名。`/r2/patch` 同样指向 R2；切回 CNB 时把路径改为 `/cnb/patch`。
 
 ### 同步、缓存和用量
 

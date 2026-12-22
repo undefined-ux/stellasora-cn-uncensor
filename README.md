@@ -18,6 +18,10 @@
 ---
 ## 使用说明
 
+> [!NOTE]
+> 默认补丁源 `https://xtlr.genermanium.top/patch` 指向R2存储桶，可能存在无法访问的情况。如果出现，请自行切换到 `https://xtlr.genermanium.top/cnb/patch` 使用cnb镜像。  
+> 注意，该镜像由于cnb策略会出现429的情况，需要多次重启游戏以完成更新(可能大于10次)。
+
 ### Windows / Android
 
 1. - Windows: 打开游戏目录 `<游戏安装位置>\StellaSora_CN\`（默认路径为 `C:\YostarGames\StellaSora_CN`）

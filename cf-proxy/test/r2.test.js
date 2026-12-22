@@ -9,7 +9,7 @@ const files = Object.fromEntries(["win", "and", "ios"].flatMap(code =>
   [`ss_${code}.mani`, "icon-0.unity3d"].map(name => [`${code}/${name}`, { sha256: digest, size: 6 }])
 ));
 
-function fixture() {
+function fixture(routePrefix = "/patch/") {
   const reads = [];
   const bucket = {
     async get(key, options) {
@@ -21,26 +21,28 @@ function fixture() {
     },
   };
   const get = (path, init = {}, ctx) => handleRequest(
-    new Request("https://proxy.example.com/r2/patch/" + path, init),
+    new Request("https://proxy.example.com" + routePrefix + path, init),
     { PATCH_BUCKET: bucket }, () => assert.fail("unexpected CNB request"), ctx,
   );
   return { reads, bucket, get };
 }
 
-test("R2 uses game platform codes, serves manifests without redirection and ignores query strings", async () => {
-  const { get } = fixture();
-  for (const code of ["win", "and", "ios"]) {
-    const res = await get(`${code}/ss_${code}.mani?t=123`);
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get("X-Patch-Version"), version);
-    assert.equal(res.headers.get("Cache-Control"), "no-store");
-    assert.equal(await res.text(), "abcdef");
-  }
-  assert.equal((await get("android/ss_and.mani")).status, 404);
-  assert.equal((await get("win/unknown.unity3d")).status, 404);
-  assert.equal((await get("win/%2Fsecret")).status, 404);
-  assert.equal((await get("win/icon-0.unity3d", { method: "PUT" })).status, 405);
-});
+for (const routePrefix of ["/patch/", "/r2/patch/"]) {
+  test(`R2 (${routePrefix}) uses game platform codes, serves manifests without redirection and ignores query strings`, async () => {
+    const { get } = fixture(routePrefix);
+    for (const code of ["win", "and", "ios"]) {
+      const res = await get(`${code}/ss_${code}.mani?t=123`);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("X-Patch-Version"), version);
+      assert.equal(res.headers.get("Cache-Control"), "no-store");
+      assert.equal(await res.text(), "abcdef");
+    }
+    assert.equal((await get("android/ss_and.mani")).status, 404);
+    assert.equal((await get("win/unknown.unity3d")).status, 404);
+    assert.equal((await get("win/%2Fsecret")).status, 404);
+    assert.equal((await get("win/icon-0.unity3d", { method: "PUT" })).status, 405);
+  });
+}
 
 test("R2 handles HEAD, resumed GET, suffixes, unsatisfiable ranges and validators", async () => {
   const { get, reads } = fixture();
@@ -98,5 +100,12 @@ test("cache keys use immutable content hashes and partial responses are never st
   const hit = await get(path + "?t=5", {}, ctx);
   assert.equal(await hit.text(), "abcdef");
   assert.equal(hit.headers.get("Cache-Control"), "no-cache, no-transform");
+  const r2AliasHit = await handleRequest(
+    new Request("https://proxy.example.com/r2/patch/" + path),
+    { PATCH_BUCKET: { get: key => key === prefix + "current.json" ? Response.json({ version, files }) : assert.fail("expected cache hit") } },
+    () => assert.fail("unexpected CNB request"),
+    ctx,
+  );
+  assert.equal(await r2AliasHit.text(), "abcdef");
   assert.equal(reads.filter(key => key.includes("/blobs/")).length, 2);
 });

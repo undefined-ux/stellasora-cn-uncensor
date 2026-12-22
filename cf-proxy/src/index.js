@@ -293,12 +293,17 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx) {
     return res || jsonResponse({ error: "Not Found" }, 404);
   }
 
-  const useR2 = url.pathname.startsWith("/r2/patch/");
-  const route = parsePatchRoute(useR2 ? url.pathname.slice(3) : url.pathname);
+  const useCnb = url.pathname.startsWith("/cnb/patch/");
+  const patchPath = useCnb
+    ? url.pathname.slice("/cnb".length)
+    : url.pathname.startsWith("/r2/patch/")
+      ? url.pathname.slice("/r2".length)
+      : url.pathname;
+  const route = parsePatchRoute(patchPath);
   if (!route) {
     return jsonResponse({ error: "Not Found" }, 404);
   }
-  if (useR2) {
+  if (!useCnb) {
     return serveR2Patch(request, route, env.PATCH_BUCKET, ctx);
   }
 
