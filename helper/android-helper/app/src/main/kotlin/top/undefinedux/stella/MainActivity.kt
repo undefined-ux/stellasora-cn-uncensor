@@ -159,14 +159,17 @@ class HelperModel(private val app: Application) : AndroidViewModel(app) {
                 withAccess(app, state.value.root) { access ->
                     val installer = Installer(dir, access, ::report)
                     when (action) {
-                        Action.Install -> installer.apply(checkNotNull(patch))
+                        Action.Install -> {
+                            installer.apply(checkNotNull(patch))
+                            app.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+                        }
                         Action.Remove -> installer.apply(null)
                         else -> installer.recover()
                     }
                 }
                 report(when (action) {
-                    Action.Install -> "已安装并复核，可以启动游戏"
-                    Action.Remove -> "已移除补丁，下载缓存已保留"
+                    Action.Install -> "已安装并复核，已清理应用缓存，可以启动游戏"
+                    Action.Remove -> "已移除补丁"
                     else -> "已恢复写入前的文件"
                 })
             }

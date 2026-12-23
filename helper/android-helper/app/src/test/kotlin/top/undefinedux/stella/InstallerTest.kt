@@ -41,7 +41,13 @@ class InstallerTest {
 
     @Test fun installRepairRemove() {
         val installer = installer()
+        File(tmp.root, "${bundle.md5}.part").writeText("stale")
         installer.apply(patch)
+        assertFalse(bundle.cached(tmp.root).exists())
+        assertFalse(File(tmp.root, "${bundle.md5}.part").exists())
+        assertFalse(File(tmp.root, "index.next").exists())
+        assertFalse(File(tmp.root, "config.next").exists())
+        assertTrue(File(tmp.root, "installed.json").exists())
         installer.apply(patch)
         assertEquals("new", map[path])
         assertEquals("unrelated|record\r\n/$path|${bundle.md5}\r\n", map[DB])
@@ -71,6 +77,7 @@ class InstallerTest {
         assertThrows(IOException::class.java) { installer().apply(patch) }
         assertEquals(initial, map)
         assertFalse(File(tmp.root, "pending.json").exists())
+        assertTrue(bundle.cached(tmp.root).exists())
     }
 
     @Test fun rejectMismatchBeforeMutation() {

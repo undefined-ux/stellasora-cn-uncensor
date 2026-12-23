@@ -76,11 +76,11 @@ class Installer(
         val currentFiles = game.hashes(files.map { DIR + it.name })
         files.forEachIndexed { i, b ->
             report("检查 ${i + 1}/${files.size} · ${b.name}")
-            val source = b.cached(root)
-            check(source.matches(b)) { "缓存不完整，请重新下载 · ${b.name}" }
             val path = DIR + b.name
             val current = currentFiles[path]
             if (current != b.md5) {
+                val source = b.cached(root)
+                check(source.matches(b)) { "缓存不完整，请重新下载 · ${b.name}" }
                 changes[path] = source
                 original[path] = current.orEmpty()
             }
@@ -164,5 +164,16 @@ class Installer(
         }
         backup.listFiles()?.forEach { it.delete() }
         if (desired == null) config.delete() else config.atomicText(desired)
+        clearCache(clearBundles = patch != null)
+    }
+
+    private fun clearCache(clearBundles: Boolean) {
+        root.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val isTemp = file.name.endsWith(".next") || file.name.endsWith(".tmp")
+            val isBundleCache = clearBundles &&
+                (file.name.matches(Regex("[0-9a-f]{32}")) || file.name.endsWith(".part"))
+            if (isTemp || isBundleCache) file.delete()
+        }
     }
 }
