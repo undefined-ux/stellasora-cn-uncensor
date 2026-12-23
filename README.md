@@ -70,7 +70,7 @@
 **手动使用脚本（已安装 `mitmproxy`）：**
 
 ```bash
-STELLA_CONFIG_JSON='{"PatchResServerUrl":"https://xtlr.genermanium.top/patch"}' mitmdump -s ios-mitm/stella_manifest_mitm.py -p 8080
+STELLA_CONFIG_JSON='{"PatchResServerUrl":"https://xtlr.genermanium.top/patch"}' mitmdump -s helper/ios-mitm/stella_manifest_mitm.py -p 8080
 ```
 
 配置写入成功后无需保持代理，后续正常启动游戏即可增量拉取反和谐补丁

@@ -15,8 +15,12 @@ def trigger(kind):
         title = f"同步补丁 · {tag}" if tag else "同步最新补丁"
     elif kind == "ios":
         title = f"同步 iOS 工具包 · {tag or 'ios-mitm'}"
+    elif kind == "windows":
+        title = f"同步 Windows 助手 · {tag or 'windows-helper'}"
+    elif kind == "android":
+        title = f"同步 Android 助手 · {tag or 'android-helper'}"
     else:
-        raise ValueError("Expected patch or ios")
+        raise ValueError("Expected patch, ios, windows, or android")
     env = {
         "SYNC_KIND": kind,
         "SYNC_TAG": tag,

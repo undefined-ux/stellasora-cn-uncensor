@@ -23,6 +23,11 @@ DOWNLOAD_REPORT = "HTTP %{http_code} | received %{size_download} bytes | %{speed
 PATCH_ARCHIVES = [f"patch-{platform}.tar.gz" for platform in PLATFORMS]
 IOS_PACKAGES = ["ios-mitm-windows-x64.zip", "ios-mitm-macos-arm64.tar.gz",
                 "ios-mitm-macos-x64.tar.gz", "ios-mitm-linux-x64.tar.gz"]
+HELPER_RELEASES = {
+    "ios": ("ios-mitm", IOS_PACKAGES),
+    "windows": ("windows-helper", ["stella-helper.exe"]),
+    "android": ("android-helper", ["stella-helper-android.apk"]),
+}
 
 
 def release_page(page, token):
@@ -96,7 +101,10 @@ def download(asset, dest):
 
 def verify(assets, dest, kind):
     checks = {}
-    for manifest in (["SHA256SUMS.txt"] if kind == "ios" else [a + ".sha256" for a in PATCH_ARCHIVES]):
+    helper = HELPER_RELEASES.get(kind)
+    manifests = ["SHA256SUMS.txt"] if helper else [a + ".sha256" for a in PATCH_ARCHIVES]
+    verified = helper[1] if helper else PATCH_ARCHIVES
+    for manifest in manifests:
         for line in (dest / manifest).read_text(encoding="utf-8").splitlines():
             digest, name = line.split(maxsplit=1)
             checks[name.lstrip("*")] = digest
@@ -105,7 +113,7 @@ def verify(assets, dest, kind):
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if asset.get("digest") and asset["digest"] != f"sha256:{digest}":
             raise ValueError(f"GitHub digest mismatch: {name}")
-        if name in (IOS_PACKAGES if kind == "ios" else PATCH_ARCHIVES) and checks.get(name) != digest:
+        if name in verified and checks.get(name) != digest:
             raise ValueError(f"SHA256 mismatch: {name}")
 
 
@@ -120,11 +128,12 @@ def sync(dest, kind, requested, force, *, releases=None):
         expected = PATCH_ARCHIVES + [a + ".sha256" for a in PATCH_ARCHIVES]
         if tag != "latest":
             expected.append("versions.json")
-    elif kind == "ios":
-        tag, latest = requested or "ios-mitm", None
-        expected = [*IOS_PACKAGES, "SHA256SUMS.txt"]
+    elif kind in HELPER_RELEASES:
+        default_tag, packages = HELPER_RELEASES[kind]
+        tag, latest = requested or default_tag, None
+        expected = [*packages, "SHA256SUMS.txt"]
     else:
-        raise ValueError("Expected patch or ios")
+        raise ValueError(f"Expected patch or one of {sorted(HELPER_RELEASES)}")
 
     item = releases[tag]
     meta = {"tagName": tag, "name": item["name"], "body": item["body"], "assets": item["assets"]}
@@ -170,10 +179,11 @@ def run():
     releases = published()
     if kind == "reconcile":
         tasks = [("patch", "", False)]
-        if "ios-mitm" in releases:
-            tasks.append(("ios", "ios-mitm", False))
+        for helper_kind, (default_tag, _) in HELPER_RELEASES.items():
+            if default_tag in releases:
+                tasks.append((helper_kind, default_tag, False))
     else:
-        tasks = [(kind, os.getenv("SYNC_TAG", "").strip(), kind == "ios" or os.getenv("SYNC_FORCE") == "true")]
+        tasks = [(kind, os.getenv("SYNC_TAG", "").strip(), kind in HELPER_RELEASES or os.getenv("SYNC_FORCE") == "true")]
     for kind, tag, force in tasks:
         with TemporaryDirectory() as tmp:
             dest = Path(tmp) / "assets"

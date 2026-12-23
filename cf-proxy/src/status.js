@@ -315,7 +315,7 @@ export async function statusPage(
   const configJson = JSON.stringify({ PatchResServerUrl: patchServerUrl });
   const configSnippet = escapeHtml(JSON.stringify({ PatchResServerUrl: patchServerUrl }, null, 2));
   const iosMitmSnippet = escapeHtml(
-    `STELLA_CONFIG_JSON='${configJson}' mitmdump -s ios-mitm/stella_manifest_mitm.py -p 8080`,
+    `STELLA_CONFIG_JSON='${configJson}' mitmdump -s helper/ios-mitm/stella_manifest_mitm.py -p 8080`,
   );
 
   const cleanCnbRepo = cnbRepoUrl.replace(/\/+$/, "");

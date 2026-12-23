@@ -1,0 +1,33 @@
+[package]
+name = "stella-helper"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+everything-ipc = "0.1.4"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["runtime_shaders"] }
+gpui-component = "1.1"
+gpui-kit-assets = "1.1"
+httpdate = "1"
+md-5 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+tempfile = "3"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+strip = true

@@ -1,0 +1,198 @@
+name: Build and Publish Android Helper
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "helper/android-helper/**"
+      - ".github/workflows/build-android-helper.yml"
+  pull_request:
+    branches:
+      - master
+    paths:
+      - "helper/android-helper/**"
+      - ".github/workflows/build-android-helper.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag on GitHub and CNB (kept non-latest)"
+        required: false
+        type: string
+        default: "android-helper"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || 'android-helper' }}
+  IS_LATEST: "false"
+  CNB_REPO: ${{ vars.CNB_REPO || 'undefined-ux/stellasora-cn-uncensor' }}
+  CNB_RELEASE_TARGET: ${{ vars.CNB_RELEASE_TARGET || 'master' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      signing_mode: ${{ steps.signing.outputs.mode }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/${RELEASE_TAG}"
+          if [[ "${RELEASE_TAG}" == latest || "${RELEASE_TAG}" == -* || "${RELEASE_TAG}" =~ ^(patch-)?[0-9]{12}$ ]]; then
+            echo "::error::Invalid tag or reserved patch version"
+            exit 1
+          fi
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install Android SDK 37 and Build Tools 37.0.0
+        run: |
+          set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "${SDKMANAGER}" --licenses >/dev/null
+          set -o pipefail
+          "${SDKMANAGER}" "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Prepare signing keystore
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_B64}" ]; then
+            if [ -z "${STORE_PASSWORD}" ] || [ -z "${KEY_ALIAS}" ] || [ -z "${KEY_PASSWORD}" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but password/alias secrets are incomplete"
+              exit 1
+            fi
+            KEYSTORE_PATH="${RUNNER_TEMP}/release.jks"
+            printf '%s' "${KEYSTORE_B64}" | base64 -d > "${KEYSTORE_PATH}"
+            echo "ANDROID_SIGNING_STORE_FILE=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+            echo "mode=release" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; falling back to debug signing"
+            echo "mode=debug" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Extract app version
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' helper/android-helper/app/build.gradle.kts | head -n 1)"
+          if [ -z "${VERSION_NAME}" ]; then
+            echo "::error::Failed to read versionName from helper/android-helper/app/build.gradle.kts"
+            exit 1
+          fi
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run unit tests, lint, and build release APK
+        working-directory: helper/android-helper
+        env:
+          ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+
+      - name: Verify and stage APK
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          APK="helper/android-helper/app/build/outputs/apk/release/app-release.apk"
+          "${ANDROID_HOME}/build-tools/37.0.0/apksigner" verify --verbose "${APK}"
+          cp "${APK}" dist/stella-helper-android.apk
+          (cd dist && sha256sum stella-helper-android.apk > SHA256SUMS.txt)
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-helper
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-helper
+          path: dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TITLE: Android Helper (${{ env.RELEASE_TAG }})
+          SIGNING_MODE: ${{ needs.build.outputs.signing_mode }}
+          APP_VERSION: ${{ needs.build.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --strict --check SHA256SUMS.txt)
+          if [ "${SIGNING_MODE}" = "release" ]; then
+            SIGNING_NOTE="Release keystore"
+          else
+            SIGNING_NOTE="Debug keystore (configure ANDROID_KEYSTORE_* secrets for release signing)"
+          fi
+          cat <<EOF > release-notes.md
+          ## Stella Sora Android Helper
+
+          - **Version**: \`v${APP_VERSION}\`
+          - **Signing**: ${SIGNING_NOTE}
+          - **Commit**: \`${GITHUB_SHA}\`
+
+          ### Downloads
+          - \`stella-helper-android.apk\` (Android 8.0+)
+          EOF
+
+          python3 .github/scripts/publish_github.py
+
+      - name: Request CNB pull from GitHub
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "::warning::CNB_TOKEN is not configured, skipping CNB sync"
+            exit 0
+          fi
+          python3 -u .github/scripts/trigger_cnb.py android

@@ -1,0 +1,147 @@
+name: Build and Publish Windows Helper
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "helper/windows-helper/**"
+      - ".github/workflows/build-windows-helper.yml"
+  pull_request:
+    branches:
+      - master
+    paths:
+      - "helper/windows-helper/**"
+      - ".github/workflows/build-windows-helper.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag on GitHub and CNB (kept non-latest)"
+        required: false
+        type: string
+        default: "windows-helper"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || 'windows-helper' }}
+  IS_LATEST: "false"
+  CNB_REPO: ${{ vars.CNB_REPO || 'undefined-ux/stellasora-cn-uncensor' }}
+  CNB_RELEASE_TARGET: ${{ vars.CNB_RELEASE_TARGET || 'master' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Validate release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/${RELEASE_TAG}"
+          if [[ "${RELEASE_TAG}" == latest || "${RELEASE_TAG}" == -* || "${RELEASE_TAG}" =~ ^(patch-)?[0-9]{12}$ ]]; then
+            echo "::error::Invalid tag or reserved patch version"
+            exit 1
+          fi
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "helper/windows-helper -> target"
+
+      - name: Check formatting, lint, and offline tests
+        working-directory: helper/windows-helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --locked --release --all-targets -- -D warnings
+          cargo test --locked --release
+
+      - name: Build release executable
+        working-directory: helper/windows-helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release
+
+      - name: Stage verified package
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          cp helper/windows-helper/target/release/stella-helper.exe dist/stella-helper.exe
+          (cd dist && sha256sum stella-helper.exe > SHA256SUMS.txt)
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-helper
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-helper
+          path: dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TITLE: Windows Helper (${{ env.RELEASE_TAG }})
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --strict --check SHA256SUMS.txt)
+          cat <<EOF > release-notes.md
+          ## Stella Sora Windows Helper
+
+          - **Commit**: \`${GITHUB_SHA}\`
+
+          ### Downloads
+          - \`stella-helper.exe\` (Windows x64)
+          EOF
+
+          python3 .github/scripts/publish_github.py
+
+      - name: Request CNB pull from GitHub
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "::warning::CNB_TOKEN is not configured, skipping CNB sync"
+            exit 0
+          fi
+          python3 -u .github/scripts/trigger_cnb.py windows

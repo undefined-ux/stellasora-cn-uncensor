@@ -5,7 +5,14 @@ on:
     branches:
       - master
     paths:
-      - "ios-mitm/**"
+      - "helper/ios-mitm/**"
+      - ".github/workflows/build-ios-mitm.yml"
+      - ".github/scripts/mitmproxy-*.sha256"
+  pull_request:
+    branches:
+      - master
+    paths:
+      - "helper/ios-mitm/**"
       - ".github/workflows/build-ios-mitm.yml"
       - ".github/scripts/mitmproxy-*.sha256"
   workflow_dispatch:
@@ -77,7 +84,7 @@ jobs:
             exit 1
           fi
           cp "${MITMDUMP_WIN}" build/ios-mitm-windows-x64/mitmdump.exe
-          cp ios-mitm/stella_manifest_mitm.py ios-mitm/start.bat ios-mitm/README.md build/ios-mitm-windows-x64/
+          cp helper/ios-mitm/stella_manifest_mitm.py helper/ios-mitm/start.bat helper/ios-mitm/README.md build/ios-mitm-windows-x64/
           (cd build && zip -qr "../dist/ios-mitm-windows-x64.zip" ios-mitm-windows-x64)
           echo "::endgroup::"
 
@@ -98,7 +105,7 @@ jobs:
               exit 1
             fi
             cp "${MITMDUMP_BIN}" "build/ios-mitm-${target}/mitmdump"
-            cp ios-mitm/stella_manifest_mitm.py ios-mitm/start.sh ios-mitm/README.md "build/ios-mitm-${target}/"
+            cp helper/ios-mitm/stella_manifest_mitm.py helper/ios-mitm/start.sh helper/ios-mitm/README.md "build/ios-mitm-${target}/"
             chmod +x "build/ios-mitm-${target}/mitmdump" "build/ios-mitm-${target}/start.sh"
             tar -C build -czf "dist/ios-mitm-${target}.tar.gz" "ios-mitm-${target}"
             echo "::endgroup::"
@@ -118,6 +125,7 @@ jobs:
 
   publish:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
