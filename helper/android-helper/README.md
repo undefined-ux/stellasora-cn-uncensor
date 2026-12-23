@@ -12,7 +12,7 @@
 
 ## 下载与校验
 
-直接读取 [CNB patch 分支](https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/tree/patch) 的 `versions.json`、`android/ss_and.mani` 和 `android/<name>.unity3d`。识别 Git LFS 指针后调用仓库的 `.git/info/lfs/objects/batch`，按返回的地址下载。下载不经过 Worker，也不需要在应用里配置令牌。
+直接读取 [CNB patch 分支](https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/tree/patch) 的 `versions.json`、`android/ss_and.mani` 和 `android/<name>.unity3d`。当缺失资源体积超过补丁全量总大小的 50% 时，直接从 CNB Release 流式下载并解压单文件全量包 `patch-android.tar.gz`（校验 `.sha256` 及每个文件的大小与 MD5，已提取文件即时落盘缓存；全量包不可用时自动回退至逐文件模式）。未超过 50% 时按逐文件模式识别 Git LFS 指针并调用仓库的 `.git/info/lfs/objects/batch` 下载。下载不经过 Worker，也不需要在应用里配置令牌。
 
 最多 4 个文件并发下载，相同 MD5 的文件只请求一次。普通下载错误和校验失败共享首次请求后的 3 次重试。遇到 HTTP 429 时暂停所有任务的新请求。每个文件独立按 2、4、8 秒指数退避，指数部分上限 120 秒。收到 Retry-After 时取两者较大值，支持秒数和 HTTP 日期。持续限流会一直等待，可以暂停下载。暂停在当前网络请求返回或超时后生效。
 

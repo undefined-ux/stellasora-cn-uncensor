@@ -11,11 +11,14 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.zip.GZIPOutputStream
 
 class CnbTest {
     @get:Rule val tmp = TemporaryFolder()
@@ -147,5 +150,104 @@ class CnbTest {
         }
         assertThrows(IllegalArgumentException::class.java) { validate(DIR + "../x.unity3d", true) }
         assertThrows(IllegalArgumentException::class.java) { validate(MANIFEST, true) }
+    }
+
+    private fun tarGz(entries: List<Pair<String, ByteArray>>): ByteArray {
+        val tar = ByteArrayOutputStream()
+        for ((name, body) in entries) {
+            val header = ByteArray(512)
+            name.toByteArray(Charsets.UTF_8).copyInto(header, 0)
+            "0000644\u0000".toByteArray(Charsets.US_ASCII).copyInto(header, 100)
+            "0000000\u0000".toByteArray(Charsets.US_ASCII).copyInto(header, 108)
+            "0000000\u0000".toByteArray(Charsets.US_ASCII).copyInto(header, 116)
+            body.size.toString(8).padStart(11, '0').plus('\u0000').toByteArray(Charsets.US_ASCII).copyInto(header, 124)
+            "00000000000\u0000".toByteArray(Charsets.US_ASCII).copyInto(header, 136)
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = '0'.code.toByte()
+            "ustar\u000000".toByteArray(Charsets.US_ASCII).copyInto(header, 257)
+            val sum = header.sumOf { (it.toInt() and 0xff).toLong() }
+            (sum.toString(8).padStart(6, '0') + "\u0000 ").toByteArray(Charsets.US_ASCII).copyInto(header, 148)
+            tar.write(header)
+            tar.write(body)
+            val pad = (512 - (body.size % 512)) % 512
+            if (pad > 0) tar.write(ByteArray(pad))
+        }
+        tar.write(ByteArray(1024))
+        val gz = ByteArrayOutputStream()
+        GZIPOutputStream(gz).use { it.write(tar.toByteArray()) }
+        return gz.toByteArray()
+    }
+
+    @Test fun downloadsFullArchiveWhenMissingExceedsHalf() {
+        val aBytes = "aaaa".toByteArray() // 4 bytes cached (40%)
+        val bBytes = "bbbbbb".toByteArray() // 6 bytes missing (60% > 50%)
+        val a = Bundle("a.unity3d", aBytes.inputStream().digestHex(), aBytes.size.toLong())
+        val b = Bundle("b.unity3d", bBytes.inputStream().digestHex(), bBytes.size.toLong())
+        a.cached(tmp.root).writeBytes(aBytes)
+
+        val archive = tarGz(listOf(
+            "patch/and/ss_and.mani" to "\$RES_VER:202612231200\n".toByteArray(),
+            "patch/and/a.unity3d" to aBytes,
+            "patch/and/b.unity3d" to bBytes,
+        ))
+        val sha = archive.inputStream().digestHex("SHA-256")
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("$sha  patch-android.tar.gz\n"))
+            server.enqueue(MockResponse().setBody(Buffer().write(archive)))
+            val client = Cnb(server.url("/repo").toString(), {})
+            val completed = AtomicInteger()
+            runBlocking {
+                client.downloadAll(tmp.root, listOf(a, b), release = "202612231200") {
+                    completed.addAndGet(it)
+                }
+            }
+            assertEquals(2, completed.get())
+            assertEquals(2, server.requestCount)
+            assertEquals("/repo/-/releases/download/patch-202612231200/patch-android.tar.gz.sha256", server.takeRequest().path)
+            assertEquals("/repo/-/releases/download/patch-202612231200/patch-android.tar.gz", server.takeRequest().path)
+            assertTrue(b.cached(tmp.root).matches(b))
+        }
+    }
+
+    @Test fun usesPerFileAtOrBelowHalfAndFallsBackOnArchive404() {
+        val aBytes = "aaaaa".toByteArray() // 5 bytes cached (50% missing -> per-file)
+        val bBytes = "bbbbb".toByteArray() // 5 bytes missing
+        val a = Bundle("a.unity3d", aBytes.inputStream().digestHex(), aBytes.size.toLong())
+        val b = Bundle("b.unity3d", bBytes.inputStream().digestHex(), bBytes.size.toLong())
+        a.cached(tmp.root).writeBytes(aBytes)
+
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("bbbbb"))
+            val client = Cnb(server.url("/repo").toString(), {})
+            val completed = AtomicInteger()
+            runBlocking {
+                client.downloadAll(tmp.root, listOf(a, b), release = "202612231200") {
+                    completed.addAndGet(it)
+                }
+            }
+            assertEquals(2, completed.get())
+            assertEquals(1, server.requestCount)
+            assertEquals("/repo/-/git/raw/patch/android/b.unity3d", server.takeRequest().path)
+
+            // 100% missing with archive 404 -> falls back cleanly to per-file raw/LFS.
+            a.cached(tmp.root).delete()
+            b.cached(tmp.root).delete()
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when (request.path) {
+                    "/repo/-/git/raw/patch/android/a.unity3d" -> MockResponse().setBody("aaaaa")
+                    "/repo/-/git/raw/patch/android/b.unity3d" -> MockResponse().setBody("bbbbb")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            completed.set(0)
+            runBlocking {
+                client.downloadAll(tmp.root, listOf(a, b), release = "202612231200") {
+                    completed.addAndGet(it)
+                }
+            }
+            assertEquals(2, completed.get())
+            assertTrue(a.cached(tmp.root).matches(a))
+            assertTrue(b.cached(tmp.root).matches(b))
+        }
     }
 }

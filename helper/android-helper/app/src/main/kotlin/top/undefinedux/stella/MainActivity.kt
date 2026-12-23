@@ -136,7 +136,7 @@ class HelperModel(private val app: Application) : AndroidViewModel(app) {
                 val p = patch ?: cnb.latest(dir).also { patch = it }
                 refreshFiles()
                 state.update { it.copy(ready = 0) }
-                cnb.downloadAll(dir, p.files) { completed ->
+                cnb.downloadAll(dir, p.files, p.release) { completed ->
                     state.update { it.copy(ready = it.ready + completed) }
                 }
                 val hashes = p.files.map { it.md5 }.toSet()
