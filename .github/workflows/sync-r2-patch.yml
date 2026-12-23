@@ -7,6 +7,11 @@ on:
         description: "Published patch-YYYYMMDDHHMM tag (empty for newest)"
         type: string
         required: false
+      skip_switch:
+        description: "Stage and verify in R2 without switching Cloudflare Transform Rules"
+        type: boolean
+        default: false
+        required: false
   workflow_run:
     workflows: ["Build Patches and Publish Release"]
     types: [completed]
@@ -25,7 +30,8 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        github.event.workflow_run.head_branch == github.event.repository.default_branch &&
-       vars.CLOUDFLARE_ACCOUNT_ID != '')
+       vars.CLOUDFLARE_ACCOUNT_ID != '' &&
+       vars.CF_ZONE_ID != '')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -34,14 +40,16 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
 
-      - name: Check R2 configuration
+      - name: Check R2 and Cloudflare Ruleset configuration
         env:
           ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          ZONE_ID: ${{ vars.CF_ZONE_ID }}
           ACCESS: ${{ secrets.R2_ACCESS_KEY_ID }}
           SECRET: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RULESET_TOKEN: ${{ secrets.CF_RULESET_TOKEN }}
         run: |
-          if [[ -z "$ACCOUNT" || -z "$ACCESS" || -z "$SECRET" ]]; then
-            echo "::error::Set CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY (see cf-proxy/README.md)"
+          if [[ -z "$ACCOUNT" || -z "$ZONE_ID" || -z "$ACCESS" || -z "$SECRET" || -z "$RULESET_TOKEN" ]]; then
+            echo "::error::Set CLOUDFLARE_ACCOUNT_ID, CF_ZONE_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and CF_RULESET_TOKEN (see cf-proxy/README.md)"
             exit 1
           fi
 
@@ -69,10 +77,14 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --disable-pip-version-check 'boto3==1.40.45'
 
-      - name: Verify all platforms and publish to R2
+      - name: Verify all platforms, stage to R2, and switch Transform Rules
         env:
           RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_ZONE_ID: ${{ vars.CF_ZONE_ID }}
+          CF_PATCH_HOSTNAME: ${{ vars.CF_PATCH_HOSTNAME }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CF_RULESET_TOKEN: ${{ secrets.CF_RULESET_TOKEN }}
+          SKIP_SWITCH: ${{ inputs.skip_switch || false }}
         run: .venv/bin/python -u .github/scripts/sync_r2.py

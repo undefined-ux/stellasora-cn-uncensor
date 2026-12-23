@@ -3,6 +3,7 @@ import { serveR2Patch } from "./r2.js";
 export { PatchCheckScheduler } from "./scheduler.js";
 
 const ROUTE_RE = /^\/patch\/(win|and|ios)\/([A-Za-z0-9._-]+)$/;
+const RELEASE_PREFIX_RE = /^\/releases\/[0-9]{12}-[0-9a-f]{12}(?=\/(?:r2\/)?patch\/)/;
 const BADGE_ROUTE_RE = /^\/badge\/([A-Za-z]+)(\.svg)?$/;
 const PLATFORM_DIR = {
   win: "win",
@@ -293,12 +294,13 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx) {
     return res || jsonResponse({ error: "Not Found" }, 404);
   }
 
-  const useCnb = url.pathname.startsWith("/cnb/patch/");
+  const pathname = url.pathname.replace(RELEASE_PREFIX_RE, "");
+  const useCnb = pathname.startsWith("/cnb/patch/");
   const patchPath = useCnb
-    ? url.pathname.slice("/cnb".length)
-    : url.pathname.startsWith("/r2/patch/")
-      ? url.pathname.slice("/r2".length)
-      : url.pathname;
+    ? pathname.slice("/cnb".length)
+    : pathname.startsWith("/r2/patch/")
+      ? pathname.slice("/r2".length)
+      : pathname;
   const route = parsePatchRoute(patchPath);
   if (!route) {
     return jsonResponse({ error: "Not Found" }, 404);

@@ -361,3 +361,12 @@ test("badge endpoint returns CN/INTL versions as SVG or Shields.io JSON and 404 
   assert.equal(unknownRes.status, 404);
   assert.equal(calls.length, 6);
 });
+
+test("rewritten /releases/<id>/patch paths remain compatible with Worker during R2 custom domain cutover", async () => {
+  const res = await handleRequest(
+    new Request("https://proxy.example.com/releases/202612231200-a1b2c3d4e5f6/patch/win/ss_win.mani"),
+    ENV,
+  );
+  // Missing PATCH_BUCKET yields 503 (meaning the route matched serveR2Patch instead of 404).
+  assert.equal(res.status, 503);
+});
