@@ -8,7 +8,6 @@
 [![Android](https://xtlr.genermanium.top/badge/and.svg)](https://xtlr.genermanium.top/patch/and/ss_and.mani)
 [![iOS](https://xtlr.genermanium.top/badge/ios.svg)](https://xtlr.genermanium.top/patch/ios/ss_ios.mani)
 
----
 
 > [!IMPORTANT]
 > AI 使用披露  
@@ -23,6 +22,11 @@
 > 注意，该镜像由于cnb策略会出现429的情况，需要多次重启游戏以完成更新(可能大于10次)
 
 ### Windows / Android
+
+> [!TIP]   
+>  如果连接速度过慢，可以考虑使用app下载补丁[Windows](https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/windows-helper/stella-helper.exe) [Android](https://github.com/undefined-ux/stellasora-cn-uncensor/releases/download/android-helper/stella-helper-android.apk)
+
+
 
 1. - Windows: 打开游戏目录 `<游戏安装位置>\StellaSora_CN\`（默认路径为 `C:\YostarGames\StellaSora_CN`）
    - Android: 打开设备目录 `/storage/emulated/0/Android/data/com.RoamingStar.StellaSora/files/`
