@@ -5635,6 +5635,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "everything-ipc",
+ "flate2",
  "gpui",
  "gpui-component",
  "gpui-kit-assets",

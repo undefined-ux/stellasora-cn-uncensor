@@ -20,7 +20,7 @@
 
 「下载并发数」默认为 4，可用滑块或加减按钮在 1～32 之间调整。设置自动保存到 `%LOCALAPPDATA%\StellaHelper\settings.json`，下次启动时读取。下载过程中也可调整，降低上限时正在传输的文件会继续完成，等活动任务数低于新上限再开始下一个文件。
 
-从 [CNB patch 分支](https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/tree/patch) 读取 `versions.json` 和 `win/ss_win.mani`，对照游戏目录下 `Persistent_Store\ss_win.mani` 的国服资源版本及客户端版本。优先处理大文件，合并 Git LFS 下载地址请求。遇到 HTTP 429 时暂停新请求、按退避时间等待并临时降低本次下载的并发上限，不修改用户设置。普通错误最多重试 3 次。每个文件都校验大小与 MD5，LFS 对象额外校验 SHA-256。
+从 [CNB patch 分支](https://cnb.cool/undefined-ux/stellasora-cn-uncensor/-/tree/patch) 读取 `versions.json` 和 `win/ss_win.mani`，对照游戏目录下 `Persistent_Store\ss_win.mani` 的国服资源版本及客户端版本。当待下载资源的体积超过补丁全量总大小的 50% 时，直接从 CNB Release 流式下载并解压单文件全量包 `patch-windows.tar.gz`（校验 `.sha256` 与包内每个文件的大小及 MD5，已校验文件即时写入缓存，暂停或中断后继续下载可复用已提取文件；若全量包暂不可用则自动回退到逐文件下载）。未超过 50% 时按逐文件模式优先处理大文件，合并 Git LFS 下载地址请求。遇到 HTTP 429 时暂停新请求、按退避时间等待并临时降低本次下载的并发上限，不修改用户设置。普通错误最多重试 3 次。每个文件都校验大小与 MD5，LFS 对象额外校验 SHA-256。
 
 助手只在用户选择安装后写入游戏目录。资源放入 `Patch_Store\AssetBundles\`，以反斜杠路径合并 `file_versions.dat`。在 `client_config.ini` 的 JSON 对象中设置 `PatchResServerUrl` 为 `https://xtlr.genermanium.top/patch`，保留其他字段。原配置格式无效时停止写入。
 
