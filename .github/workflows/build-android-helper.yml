@@ -62,14 +62,21 @@ jobs:
           distribution: temurin
           java-version: "25"
 
-      - name: Install Android SDK 37 and Build Tools 37.0.0
+      - name: Ensure Android SDK 37.0 and Build Tools 37.0.0
         run: |
           set -euo pipefail
-          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          set +o pipefail
-          yes | "${SDKMANAGER}" --licenses >/dev/null
-          set -o pipefail
-          "${SDKMANAGER}" "platforms;android-37" "build-tools;37.0.0"
+          MISSING=()
+          [ -d "${ANDROID_HOME}/platforms/android-37.0" ] || MISSING+=("platforms;android-37.0")
+          [ -d "${ANDROID_HOME}/build-tools/37.0.0" ] || MISSING+=("build-tools;37.0.0")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            set +o pipefail
+            yes 2>/dev/null | "${SDKMANAGER}" --licenses >/dev/null
+            set -o pipefail
+            "${SDKMANAGER}" "${MISSING[@]}"
+          else
+            echo "Using pre-installed Android SDK at ${ANDROID_HOME}"
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -90,7 +97,7 @@ jobs:
               echo "::error::ANDROID_KEYSTORE_BASE64 is set, but password/alias secrets are incomplete"
               exit 1
             fi
-            KEYSTORE_PATH="${RUNNER_TEMP}/release.jks"
+            KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
             printf '%s' "${KEYSTORE_B64}" | base64 -d > "${KEYSTORE_PATH}"
             echo "ANDROID_SIGNING_STORE_FILE=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
             echo "mode=release" >> "${GITHUB_OUTPUT}"
