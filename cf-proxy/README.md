@@ -2,7 +2,8 @@
 
 将游戏的 `PatchResServerUrl` 请求代理到 R2 存储桶或 CNB 仓库：
 
-- `/`：HTML 状态页，显示 GitHub Actions 构建状态、各端补丁版本与 CN/INTL 对应版本，并通过平台 Tab 展示对应端使用说明。页面可缓存 30 秒。
+- `/`：HTML 状态页，显示 GitHub Actions 构建状态、各端补丁版本与 CN/INTL 对应版本，并通过平台 Tab 展示对应端使用说明及 Windows/Android 补丁助手 App（CNB Release 与 GitHub Release）下载链接。页面可缓存 30 秒。
+- `/llm.txt` 与 `/llms.txt`：面向 LLM 的纯文本引导文件，说明中国大陆用户优先使用补丁助手 App 以绕过 Cloudflare 高峰时段卡顿与 CNB 429 限速，并附带各平台下载与配置链接。
 - `/badge/<platform>.svg` 与 `/badge/<platform>`：直接输出 SVG 徽章或 Shields.io Endpoint JSON（支持 `win` / `windows`、`and` / `android`、`ios`），显示对应平台适配的 CN / INTL 资源版本。
 - `/health`：独立的 JSON 健康检查，不访问 CNB。
 - `/patch/<platform>/<filename>` 与 `/r2/patch/<platform>/<filename>`：由 Cloudflare URL Rewrite Rule 原子重写至 R2 不可变版本目录 `releases/<version>-<nonce>/patch/<platform>/<filename>`，经 R2 Custom Domain + Cloudflare 边缘缓存直接返回（**不消耗 Worker 请求额度**）。支持 `win`、`and`、`ios`、HEAD 和 Range 续传。此路径不访问 CNB。
@@ -13,8 +14,10 @@
 
 1. 在部署 Worker 的同一 Cloudflare 账户中创建 Standard 存储桶 `stellasora-patches`，使用默认管辖区。保持 `r2.dev` 关闭，改为连接 **Custom Domain**（例如 `xtlr.genermanium.top`）。
 2. 为避免 `/patch/*` 消耗 Workers 每日 10 万次免费额度，将域名从 Worker Custom Domain 调整为 **R2 Custom Domain + 定向 Worker Routes**：
-   - 仅将以下 4 条路径通过 Zone **Worker Routes** 绑定到 `stellasora-patch-proxy`：
+   - 仅将以下 6 条路径通过 Zone **Worker Routes** 绑定到 `stellasora-patch-proxy`：
      - `xtlr.genermanium.top/`
+     - `xtlr.genermanium.top/llm.txt`
+     - `xtlr.genermanium.top/llms.txt`
      - `xtlr.genermanium.top/health`
      - `xtlr.genermanium.top/badge/*`
      - `xtlr.genermanium.top/cnb/*`
@@ -69,6 +72,7 @@
 - `CNB_BRANCH`：分支名，默认 `patch`
 - `GITHUB_REPO`：GitHub 仓库路径，默认 `undefined-ux/stellasora-cn-uncensor`
 - `GITHUB_WORKFLOW`：查询状态的 GitHub Actions 工作流文件名，默认 `build-patch.yml`
+- `WINDOWS_HELPER_TAG` / `ANDROID_HELPER_TAG` / `IOS_MITM_TAG`：辅助工具发布 Tag，默认分别为 `windows-helper`、`android-helper`、`ios-mitm`
 - `PATCH_CHECK_TOKEN`：自动检查补丁所需的 Worker Secret。使用仅授权目标仓库、具有 Actions 读写权限的 GitHub fine-grained token。在 Cloudflare Worker 的运行时设置中添加加密 Secret，或运行 `npx wrangler secret put PATCH_CHECK_TOKEN`。不要将令牌写入 `wrangler.toml`。
 - `GITHUB_TOKEN`（可选，私有仓库或提高 API 限流时通过 `npx wrangler secret put GITHUB_TOKEN` 设置）
 - `CNB_TOKEN`（可选，私有仓库时通过 `npx wrangler secret put CNB_TOKEN` 设置）

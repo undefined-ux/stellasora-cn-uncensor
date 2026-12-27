@@ -1,3 +1,5 @@
+import { buildHelperLinks } from "./llm.js";
+
 const PLATFORMS = [
   {
     code: "win",
@@ -5,6 +7,9 @@ const PLATFORMS = [
     verKey: "windows",
     name: "Windows",
     badge: "PC",
+    helperKey: "windows",
+    helperDesc:
+      "中国大陆用户推荐使用 stella-helper.exe 下载并安装补丁，可绕过 Cloudflare 高峰时段卡顿与 CNB 429 限速。",
     steps: [
       "打开游戏目录 <code>&lt;游戏安装位置&gt;\\StellaSora_CN\\</code>（默认路径为 <code>C:\\YostarGames\\StellaSora_CN\\client_config.ini</code>）。",
       "默认情况下不存在 <code>client_config.ini</code>，直接新建该文件并写入下方 JSON；若已存在，请将字段合并进去并保留其他无关字段。",
@@ -18,6 +23,9 @@ const PLATFORMS = [
     verKey: "android",
     name: "Android",
     badge: "APK",
+    helperKey: "android",
+    helperDesc:
+      "中国大陆用户推荐使用 stella-helper-android.apk 下载补丁（写入游戏目录需 Shizuku 或 Root），可绕过 Cloudflare 高峰时段卡顿与 CNB 429 限速。",
     steps: [
       "打开设备目录 <code>/storage/emulated/0/Android/data/com.RoamingStar.StellaSora/files/</code>。",
       "默认情况下不存在 <code>client_config.ini</code>，直接在该目录下新建 <code>client_config.ini</code> 并写入下方 JSON；若已存在则合并字段并保留其他配置。",
@@ -281,7 +289,9 @@ export async function statusPage(
     origin,
     cnbRepoUrl = "https://cnb.cool/undefined-ux/stellasora-cn-uncensor",
     iosMitmTag = "ios-mitm",
-    githubRepo,
+    windowsHelperTag = "windows-helper",
+    androidHelperTag = "android-helper",
+    githubRepo = "undefined-ux/stellasora-cn-uncensor",
     githubWorkflow,
     githubToken,
     rawUrl,
@@ -318,10 +328,15 @@ export async function statusPage(
     `STELLA_CONFIG_JSON='${configJson}' mitmdump -s helper/ios-mitm/stella_manifest_mitm.py -p 8080`,
   );
 
-  const cleanCnbRepo = cnbRepoUrl.replace(/\/+$/, "");
-  const encodedMitmTag = encodeURIComponent(iosMitmTag);
-  const mitmDownloadBase = `${cleanCnbRepo}/-/releases/download/${encodedMitmTag}`;
-  const mitmReleaseUrl = `${cleanCnbRepo}/-/releases/tag/${encodedMitmTag}`;
+  const helperLinks = buildHelperLinks({
+    cnbRepoUrl,
+    githubRepo,
+    windowsHelperTag,
+    androidHelperTag,
+    iosMitmTag,
+  });
+  const mitmDownloadBase = helperLinks.iosMitm.cnbDownloadBase;
+  const mitmReleaseUrl = helperLinks.iosMitm.cnbRelease;
 
   const mitmDownloadsHtml = `<div class="dl-block">
     <div class="dl-head">
@@ -335,6 +350,25 @@ export async function statusPage(
       ).join("")}
     </div>
   </div>`;
+
+  const renderAppDownloads = (p) => {
+    const helper = p.helperKey ? helperLinks[p.helperKey] : null;
+    if (!helper) return "";
+    return `<div class="dl-block">
+      <div class="dl-head">
+        <span class="dl-title">推荐：下载 ${escapeHtml(p.name)} 补丁助手 App</span>
+        <span class="dl-links">
+          <a class="muted-link" href="${escapeHtml(helper.cnbRelease)}" target="_blank" rel="noreferrer">CNB 发布页 ↗</a>
+          <a class="muted-link" href="${escapeHtml(helper.githubRelease)}" target="_blank" rel="noreferrer">GitHub 发布页 ↗</a>
+        </span>
+      </div>
+      <p class="dl-desc">${escapeHtml(p.helperDesc)}</p>
+      <div class="dl-grid">
+        <a class="btn-outline" href="${escapeHtml(helper.cnbDownload)}" target="_blank" rel="noreferrer"><span>CNB Release（国内推荐）</span><span class="dl-ext">↓</span></a>
+        <a class="btn-outline" href="${escapeHtml(helper.githubDownload)}" target="_blank" rel="noreferrer"><span>GitHub Release</span><span class="dl-ext">↓</span></a>
+      </div>
+    </div>`;
+  };
 
   const tabInputs = PLATFORMS.map(
     (p) =>
@@ -364,6 +398,8 @@ export async function statusPage(
       ? `<a href="/${routePath}" aria-label="${p.name} 资源清单 ${escapeHtml(m.version)}">${escapeHtml(m.version)} ↗</a>`
       : `<span class="muted">暂不可用</span>`;
     const stepsHtml = p.steps.map((s) => `<li>${s}</li>`).join("");
+    const appDownloadsHtml = renderAppDownloads(p);
+    const manualHeadingHtml = appDownloadsHtml ? `<div class="code-label">或手动配置 client_config.ini</div>` : "";
     const extraHtml = p.mitm
       ? `${mitmDownloadsHtml}<div class="code-label">手动使用脚本（已安装 mitmproxy）</div><pre><code>${iosMitmSnippet}</code></pre>`
       : `<div class="code-label">client_config.ini</div><pre><code>${configSnippet}</code></pre>`;
@@ -400,6 +436,8 @@ export async function statusPage(
 
       <div class="card-body">
         <h3>${p.name} 使用说明</h3>
+        ${appDownloadsHtml}
+        ${manualHeadingHtml}
         <ol class="steps">${stepsHtml}</ol>
         ${extraHtml}
         <p class="callout">${escapeHtml(p.note)}</p>
@@ -414,6 +452,7 @@ export async function statusPage(
   return new Response(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="alternate" type="text/plain" href="/llm.txt" title="LLM Guide">
 <title>Stella Sora · 补丁状态与使用说明</title>
 <style>
 *,*::before,*::after{box-sizing:border-box}
@@ -530,9 +569,11 @@ h1{margin:0;font-size:clamp(22px,3.5vw,28px);font-weight:600;letter-spacing:-.02
 .steps{margin:0 0 16px;padding-left:20px;color:#d4d4d8}
 .steps li{margin:7px 0}
 
-.dl-block{margin:16px 0}
-.dl-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.dl-block{margin:12px 0 18px}
+.dl-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px}
 .dl-title{font-size:13px;font-weight:500;color:var(--fg)}
+.dl-links,.footer-links{display:inline-flex;align-items:center;gap:12px;flex-wrap:wrap}
+.dl-desc{margin:0 0 10px;font-size:12.5px;color:var(--muted-fg)}
 .muted-link{font-size:12px;color:var(--muted-fg)}
 .muted-link:hover{color:var(--fg)}
 .dl-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
@@ -594,7 +635,10 @@ footer{
 
   <footer>
     <span>点击补丁版本可直接打开清单文件</span>
-    <a class="muted-link" href="/">刷新状态 ↻</a>
+    <span class="footer-links">
+      <a class="muted-link" href="/llm.txt">llm.txt</a>
+      <a class="muted-link" href="/">刷新状态 ↻</a>
+    </span>
   </footer>
 </main></body></html>`, { headers });
 }

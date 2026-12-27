@@ -25,6 +25,8 @@ CNB_BRANCH = "patch"
 GITHUB_REPO = "undefined-ux/stellasora-cn-uncensor"
 GITHUB_WORKFLOW = "build-patch.yml"
 IOS_MITM_TAG = "ios-mitm"
+WINDOWS_HELPER_TAG = "windows-helper"
+ANDROID_HELPER_TAG = "android-helper"
 POINTER_CACHE_TTL = "300"
 LFS_URL_CACHE_TTL = "120"
 # Direct LFS download URL template (bypasses LFS Batch API).

@@ -71,6 +71,23 @@ test("homepage renders GitHub CI status, CN/INTL versions, and platform usage ta
   assert.match(html, /Windows 使用说明/);
   assert.match(html, /Android 使用说明/);
   assert.match(html, /iOS 使用说明/);
+  assert.match(
+    html,
+    /https:\/\/cnb\.cool\/undefined-ux\/stellasora-cn-uncensor\/-\/releases\/download\/windows-helper\/stella-helper\.exe/,
+  );
+  assert.match(
+    html,
+    /https:\/\/github\.com\/undefined-ux\/stellasora-cn-uncensor\/releases\/download\/windows-helper\/stella-helper\.exe/,
+  );
+  assert.match(
+    html,
+    /https:\/\/cnb\.cool\/undefined-ux\/stellasora-cn-uncensor\/-\/releases\/download\/android-helper\/stella-helper-android\.apk/,
+  );
+  assert.match(
+    html,
+    /https:\/\/github\.com\/undefined-ux\/stellasora-cn-uncensor\/releases\/download\/android-helper\/stella-helper-android\.apk/,
+  );
+  assert.match(html, /href="\/llm\.txt"/);
   assert.match(html, /ios-mitm-windows-x64\.zip/);
   assert.match(html, /ios-mitm-macos-arm64\.tar\.gz/);
   assert.match(html, /ios-mitm-linux-x64\.tar\.gz/);
@@ -369,4 +386,55 @@ test("rewritten /releases/<id>/patch paths remain compatible with Worker during 
   );
   // Missing PATCH_BUCKET yields 503 (meaning the route matched serveR2Patch instead of 404).
   assert.equal(res.status, 503);
+});
+
+test("llm.txt and llms.txt serve Mainland China app download guidance without upstream calls or credential leaks", async () => {
+  let upstreamCalls = 0;
+  const fakeFetch = async () => {
+    upstreamCalls++;
+    throw new Error("should not call upstream for llm.txt");
+  };
+  const env = {
+    ...ENV,
+    CNB_TOKEN: "secret-cnb-token",
+    GITHUB_TOKEN: "secret-gh-token",
+    WINDOWS_HELPER_TAG: "win-v2",
+    ANDROID_HELPER_TAG: "and-v2",
+  };
+
+  const llmRes = await handleRequest(new Request("https://proxy.example.com/llm.txt"), env, fakeFetch);
+  const llmsRes = await handleRequest(new Request("https://proxy.example.com/llms.txt"), env, fakeFetch);
+  const headRes = await handleRequest(new Request("https://proxy.example.com/llm.txt", { method: "HEAD" }), env, fakeFetch);
+
+  assert.equal(llmRes.status, 200);
+  assert.equal(llmsRes.status, 200);
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.body, null);
+  assert.match(llmRes.headers.get("content-type"), /text\/plain; charset=utf-8/i);
+  assert.equal(upstreamCalls, 0);
+
+  const text = await llmRes.text();
+  assert.equal(text, await llmsRes.text());
+  assert.match(text, /中国大陆/);
+  assert.match(text, /Cloudflare/);
+  assert.match(text, /429/);
+  assert.match(text, /https:\/\/proxy\.example\.com\/patch/);
+  assert.match(text, /https:\/\/proxy\.example\.com\/cnb\/patch/);
+  assert.match(
+    text,
+    /https:\/\/cnb\.cool\/undefined-ux\/stellasora-cn-uncensor\/-\/releases\/download\/win-v2\/stella-helper\.exe/,
+  );
+  assert.match(
+    text,
+    /https:\/\/github\.com\/undefined-ux\/stellasora-cn-uncensor\/releases\/download\/win-v2\/stella-helper\.exe/,
+  );
+  assert.match(
+    text,
+    /https:\/\/cnb\.cool\/undefined-ux\/stellasora-cn-uncensor\/-\/releases\/download\/and-v2\/stella-helper-android\.apk/,
+  );
+  assert.match(
+    text,
+    /https:\/\/github\.com\/undefined-ux\/stellasora-cn-uncensor\/releases\/download\/and-v2\/stella-helper-android\.apk/,
+  );
+  assert.doesNotMatch(text, /secret-cnb-token|secret-gh-token/);
 });

@@ -1,3 +1,4 @@
+import { llmTxtResponse } from "./llm.js";
 import { badgeResponse, statusPage } from "./status.js";
 import { serveR2Patch } from "./r2.js";
 export { PatchCheckScheduler } from "./scheduler.js";
@@ -272,11 +273,23 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, ctx) {
       origin: url.origin,
       cnbRepoUrl: repoUrl(env),
       iosMitmTag: env.IOS_MITM_TAG || "ios-mitm",
+      windowsHelperTag: env.WINDOWS_HELPER_TAG || "windows-helper",
+      androidHelperTag: env.ANDROID_HELPER_TAG || "android-helper",
       githubRepo: env.GITHUB_REPO || "undefined-ux/stellasora-cn-uncensor",
       githubWorkflow: env.GITHUB_WORKFLOW || "build-patch.yml",
       githubToken: env.GITHUB_TOKEN || null,
       rawUrl: (path) => buildRawUrl(env, path),
       auth: buildAuthHeader(env),
+    });
+  }
+  if (url.pathname === "/llm.txt" || url.pathname === "/llms.txt") {
+    return llmTxtResponse(request, {
+      origin: url.origin,
+      cnbRepoUrl: repoUrl(env),
+      githubRepo: env.GITHUB_REPO || "undefined-ux/stellasora-cn-uncensor",
+      windowsHelperTag: env.WINDOWS_HELPER_TAG || "windows-helper",
+      androidHelperTag: env.ANDROID_HELPER_TAG || "android-helper",
+      iosMitmTag: env.IOS_MITM_TAG || "ios-mitm",
     });
   }
   if (url.pathname === "/health") {
